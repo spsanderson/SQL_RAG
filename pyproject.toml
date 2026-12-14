@@ -13,27 +13,49 @@ authors = [
     {name = "Steven P. Sanderson II, MPH", email = "noreply@sqlrag.com"}
 ]
 dependencies = [
-    "chromadb>=0.4.0",
-    "langchain>=0.1.0",
-    "ollama>=0.1.0",
-    "pandas>=2.0.0",
-    "pyodbc>=5.0.0",
-    "sqlalchemy>=2.0.0",
-    "streamlit>=1.30.0",
-    "sentence-transformers>=2.2.0",
-    "pyyaml>=6.0",
-    "pydantic>=2.0.0"
+    "chromadb>=0.4.0,<2.0.0",
+    "pandas>=2.0.0,<3.0.0",
+    "pydantic>=2.0.0,<3.0.0",
+    "pyodbc>=5.0.0,<6.0.0",
+    "python-dotenv>=1.0.0,<2.0.0",
+    "pyyaml>=6.0,<7.0",
+    "requests>=2.31.0,<3.0.0",
+    "sentence-transformers>=2.2.0,<6.0.0",
+    "sqlalchemy>=2.0.0,<3.0.0",
+    "sqlglot>=25.0.0,<31.0.0",
+    "streamlit>=1.30.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
+demo = [
+    "rdata>=0.10.0,<2.0.0",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
     "black>=23.0.0",
     "isort>=5.0.0",
     "pylint>=3.0.0",
-    "mypy>=1.0.0"
+    "mypy>=1.0.0",
 ]
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["src*"]
+
+[tool.black]
+line-length = 88
+target-version = ["py39"]
+
+[tool.isort]
+profile = "black"
+line_length = 88
+
+[tool.mypy]
+python_version = "3.9"
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

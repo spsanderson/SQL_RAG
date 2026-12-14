@@ -20,7 +20,7 @@ logger = get_logger(__name__)
 
 
 class RAGOrchestrator:
-    """Orchestrates the RAG flow: Retrieve -> Generate -> Execute."""
+    """Orchestrates the RAG flow: Retrieve -> Generate -> Validate -> Execute."""
 
     def __init__(
         self,
@@ -29,7 +29,7 @@ class RAGOrchestrator:
         prompt_builder: PromptBuilder,
         sql_parser: SQLParser,
         query_executor: QueryExecutor,
-        validator: Optional[SQLValidator] = None
+        validator: Optional[SQLValidator] = None,
     ):
         """
         Initialize the orchestrator.
@@ -49,12 +49,19 @@ class RAGOrchestrator:
         self.sql_parser = sql_parser
         self.query_executor = query_executor
 
-        # Use provided validator or create default from schema
         if validator is not None:
             self.validator = validator
         else:
             schema = self.query_executor.pool.get_adapter().get_schema()
             self.validator = SQLValidator(schema)
+
+        self._sync_executor_validator()
+
+    def _sync_executor_validator(self) -> None:
+        """Attach validator to QueryExecutor when supported (defense-in-depth)."""
+        set_val_fn = getattr(type(self.query_executor), "set_validator", None)
+        if callable(set_val_fn):
+            set_val_fn(self.query_executor, self.validator)
 
     def set_validator(self, validator: SQLValidator) -> None:
         """
@@ -64,11 +71,12 @@ class RAGOrchestrator:
             validator: The SQL validator to use for query validation.
         """
         self.validator = validator
+        self._sync_executor_validator()
 
     def process_query(
         self,
         user_question: str,
-        history: Optional[List[Dict[str, Any]]] = None
+        history: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Process a user question and return the results.
@@ -79,60 +87,110 @@ class RAGOrchestrator:
 
         Returns:
             Dictionary containing the result with status, data, SQL,
-            and processing steps.
+            processing steps, and total_duration.
         """
-        start_time = time.time()
+        start_time = time.monotonic()
         result: Dict[str, Any] = {
             "question": user_question,
-            "steps": []
+            "steps": [],
         }
 
-        # 1. Retrieve Context
-        context_str = self._retrieve_context(user_question, result)
+        try:
+            # 1. Retrieve Context
+            context_str = self._retrieve_context(user_question, result)
+            if result.get("status") == "error":
+                return result
 
-        # 2. Build Prompt
-        prompt = self.prompt_builder.build_prompt(
-            user_question=user_question,
-            context_str=context_str,
-            history=history
-        )
+            # 2. Build Prompt
+            prompt = self._build_prompt(user_question, context_str, history, result)
+            if result.get("status") == "error":
+                return result
 
-        # 3. Generate and Validate SQL
-        sql_query = self._generate_sql(prompt, result)
-        if result.get("status") == "error":
+            # 3. Generate and Validate SQL
+            sql_query = self._generate_sql(prompt, result)
+            if result.get("status") == "error":
+                return result
+
+            # 4. Execute SQL
+            self._execute_sql(sql_query, result)
             return result
-
-        # 4. Execute SQL
-        self._execute_sql(sql_query, result)
-
-        result["total_duration"] = time.time() - start_time
-        return result
+        finally:
+            result["total_duration"] = time.monotonic() - start_time
 
     def _retrieve_context(
         self,
         user_question: str,
-        result: Dict[str, Any]
+        result: Dict[str, Any],
     ) -> str:
         """Retrieve relevant context for the question."""
-        retrieval_start = time.time()
-        documents = self.retriever.retrieve(user_question)
-        context_str = self.retriever.format_context(documents)
-        result["steps"].append({
-            "name": "retrieval",
-            "duration": time.time() - retrieval_start,
-            "documents_count": len(documents)
-        })
-        return context_str
+        retrieval_start = time.monotonic()
+        try:
+            documents = self.retriever.retrieve(user_question)
+            context_str = self.retriever.format_context(documents)
+            result["steps"].append({
+                "name": "retrieval",
+                "duration": time.monotonic() - retrieval_start,
+                "documents_count": len(documents),
+            })
+            return context_str
+        except Exception as e:
+            logger.error("Context retrieval failed: %s", e, exc_info=True)
+            result["steps"].append({
+                "name": "retrieval",
+                "duration": time.monotonic() - retrieval_start,
+                "error": str(e),
+            })
+            result["status"] = "error"
+            result["error"] = f"Context retrieval failed: {e}"
+            return ""
+
+    def _build_prompt(
+        self,
+        user_question: str,
+        context_str: str,
+        history: Optional[List[Dict[str, Any]]],
+        result: Dict[str, Any],
+    ) -> str:
+        """Construct the LLM prompt safely."""
+        prompt_start = time.monotonic()
+        try:
+            prompt = self.prompt_builder.build_prompt(
+                user_question=user_question,
+                context_str=context_str,
+                history=history,
+            )
+            result["steps"].append({
+                "name": "prompt_building",
+                "duration": time.monotonic() - prompt_start,
+            })
+            return prompt
+        except Exception as e:
+            logger.error("Prompt building failed: %s", e, exc_info=True)
+            result["steps"].append({
+                "name": "prompt_building",
+                "duration": time.monotonic() - prompt_start,
+                "error": str(e),
+            })
+            result["status"] = "error"
+            result["error"] = f"Prompt construction failed: {e}"
+            return ""
 
     def _generate_sql(
         self,
         prompt: str,
-        result: Dict[str, Any]
+        result: Dict[str, Any],
     ) -> str:
-        """Generate and validate SQL with retry logic."""
+        """
+        Generate and validate SQL.
+
+        Retries only SQL parsing or security validation failures (providing the
+        rejected SQL and reason in retry feedback). Does NOT retry LLM transport
+        or generation errors (handled by OllamaClient) to prevent retry amplification.
+        """
         max_retries = 3
         current_try = 0
         last_error: Optional[str] = None
+        last_sql: Optional[str] = None
         sql_query = "NO_SQL"
 
         while current_try < max_retries:
@@ -141,75 +199,110 @@ class RAGOrchestrator:
 
             current_prompt = prompt
             if last_error:
-                current_prompt += (
-                    f"\n\nPrevious attempt failed with error: {last_error}\n"
-                    "Please correct the query."
-                )
+                feedback_lines = [
+                    f"\n\nPrevious attempt failed with error: {last_error}"
+                ]
+                if last_sql:
+                    feedback_lines.append(f"Rejected SQL:\n{last_sql}")
+                feedback_lines.append("Please correct the query.")
+                current_prompt += "\n".join(feedback_lines)
 
-            generation_start = time.time()
+            generation_start = time.monotonic()
             try:
                 llm_response = self.llm_client.generate(current_prompt)
                 result["steps"].append({
                     "name": f"generation_try_{current_try}",
-                    "duration": time.time() - generation_start,
-                    "model": llm_response.model
+                    "duration": time.monotonic() - generation_start,
+                    "model": llm_response.model,
                 })
-
-                sql_query = self.sql_parser.parse(llm_response.content)
-                result["generated_sql"] = sql_query
-                logger.info("Generated SQL: %s", sql_query)
-
-                if sql_query.upper() == "NO_SQL":
-                    break
-
-                # Validate SQL
-                self._validate_sql(sql_query)
-                break  # Validation passed
-
-            except SecurityError as e:
-                logger.warning(
-                    "SQL Validation failed on attempt %d: %s",
-                    current_try, e
-                )
-                last_error = str(e)
-                if current_try == max_retries:
-                    result["status"] = "error"
-                    result["error"] = (
-                        f"Security Violation after {max_retries} attempts: {e}"
-                    )
-                    return "NO_SQL"
-
             except LLMGenerationError as e:
                 logger.warning(
-                    "Generation failed on attempt %d: %s",
-                    current_try, e
+                    "LLM generation failed on attempt %d: %s",
+                    current_try,
+                    e,
+                )
+                result["steps"].append({
+                    "name": f"generation_try_{current_try}",
+                    "duration": time.monotonic() - generation_start,
+                    "error": str(e),
+                })
+                result["status"] = "error"
+                result["error"] = f"Generation failed: {e}"
+                return "NO_SQL"
+            except Exception as e:
+                logger.error(
+                    "Unexpected generation error on attempt %d: %s",
+                    current_try,
+                    e,
+                    exc_info=True,
+                )
+                result["steps"].append({
+                    "name": f"generation_try_{current_try}",
+                    "duration": time.monotonic() - generation_start,
+                    "error": str(e),
+                })
+                result["status"] = "error"
+                result["error"] = f"Unexpected error: {e}"
+                return "NO_SQL"
+
+            candidate_sql: Optional[str] = None
+            try:
+                candidate_sql = self.sql_parser.parse(llm_response.content)
+                logger.debug("Parsed SQL candidate: %s", candidate_sql)
+
+                if candidate_sql.upper() == "NO_SQL":
+                    sql_query = "NO_SQL"
+                    result["generated_sql"] = "NO_SQL"
+                    break
+
+                # Validate SQL BEFORE storing generated_sql in result
+                self._validate_sql(candidate_sql)
+                sql_query = candidate_sql
+                result["generated_sql"] = sql_query
+                break
+
+            except (SecurityError, ValueError) as e:
+                logger.warning(
+                    "SQL validation/parsing failed on attempt %d: %s",
+                    current_try,
+                    e,
                 )
                 last_error = str(e)
+                last_sql = candidate_sql
                 if current_try == max_retries:
                     result["status"] = "error"
-                    result["error"] = f"Generation failed: {e}"
+                    prefix = (
+                        f"Security Violation after {max_retries} attempts"
+                        if isinstance(e, SecurityError)
+                        else f"SQL parsing failed after {max_retries} attempts"
+                    )
+                    result["error"] = f"{prefix}: {e}"
                     return "NO_SQL"
 
             except Exception as e:
                 logger.error(
-                    "Unexpected error on attempt %d: %s",
-                    current_try, e, exc_info=True
+                    "Unexpected validation error on attempt %d: %s",
+                    current_try,
+                    e,
+                    exc_info=True,
                 )
-                last_error = str(e)
-                if current_try == max_retries:
-                    result["status"] = "error"
-                    result["error"] = f"Unexpected error: {e}"
-                    return "NO_SQL"
+                result["status"] = "error"
+                result["error"] = f"Unexpected error: {e}"
+                return "NO_SQL"
 
         return sql_query
 
     def _validate_sql(self, sql_query: str) -> None:
         """Validate SQL query against security rules and schema."""
-        self.validator.validate_query(sql_query)
-        self.validator.validate_schema(sql_query)
-        self.validator.validate_columns(sql_query)
-        self.validator.validate_complexity(sql_query)
-        self.validator.enforce_result_limit(sql_query)
+        validate_fn = getattr(type(self.validator), "validate", None)
+        if callable(validate_fn):
+            validate_fn(self.validator, sql_query)
+        else:
+            self.validator.validate_query(sql_query)
+            self.validator.validate_schema(sql_query)
+            self.validator.validate_columns(sql_query)
+            self.validator.validate_complexity(sql_query)
+            self.validator.enforce_result_limit(sql_query)
 
     def _execute_sql(self, sql_query: str, result: Dict[str, Any]) -> None:
         """Execute the SQL query and populate the result."""
@@ -218,18 +311,19 @@ class RAGOrchestrator:
             result["data"] = None
             return
 
-        execution_start = time.time()
+        execution_start = time.monotonic()
         try:
             query_result = self.query_executor.execute(sql_query)
             result["status"] = "success"
             result["data"] = {
                 "columns": query_result.columns,
                 "rows": query_result.rows,
-                "row_count": query_result.row_count
+                "row_count": query_result.row_count,
+                "truncated": bool(getattr(query_result, "truncated", False)),
             }
             result["steps"].append({
                 "name": "execution",
-                "duration": time.time() - execution_start
+                "duration": time.monotonic() - execution_start,
             })
         except DatabaseError as e:
             logger.error("Query execution failed: %s", e)
@@ -237,8 +331,8 @@ class RAGOrchestrator:
             result["error"] = str(e)
             result["steps"].append({
                 "name": "execution",
-                "duration": time.time() - execution_start,
-                "error": str(e)
+                "duration": time.monotonic() - execution_start,
+                "error": str(e),
             })
         except Exception as e:
             logger.error(
@@ -248,6 +342,6 @@ class RAGOrchestrator:
             result["error"] = str(e)
             result["steps"].append({
                 "name": "execution",
-                "duration": time.time() - execution_start,
-                "error": str(e)
+                "duration": time.monotonic() - execution_start,
+                "error": str(e),
             })
