@@ -7,8 +7,9 @@ import pytest
 
 from src.core.exceptions import DatabaseError, LLMGenerationError, SecurityError
 from src.core.orchestrator import RAGOrchestrator
-from src.database.models import QueryResult
+from src.database.models import DatabaseConfig, QueryResult, SchemaElement
 from src.llm.models import LLMResponse
+from src.llm.prompt_builder import PromptBuilder
 
 
 @pytest.fixture
@@ -198,3 +199,75 @@ def test_process_query_execution_error(orchestrator, orchestrator_mocks):
     assert result["status"] == "error"
     assert "DB Error" in result["error"]
     assert "total_duration" in result
+
+
+def test_orchestrator_wires_sqlite_dialect_and_max_rows_to_validator(
+    orchestrator_mocks,
+):
+    """Default SQLValidator receives sqlite dialect and max_rows from pool config."""
+    schema_elements = [
+        SchemaElement(name="Patients", type="table"),
+        SchemaElement(
+            name="Patients.FirstName",
+            type="column",
+            metadata={"table": "Patients"},
+        ),
+    ]
+    orchestrator_mocks["prompt_builder"] = PromptBuilder(dialect="SQLite")
+    orchestrator_mocks["query_executor"].pool.config = DatabaseConfig(
+        database="demo.db",
+        type="sqlite",
+        max_rows=25,
+    )
+    orchestrator_mocks["query_executor"].pool.get_adapter().get_schema.return_value = (
+        schema_elements
+    )
+
+    orch = RAGOrchestrator(**orchestrator_mocks)
+
+    assert orch.validator.dialect == "sqlite"
+    assert orch.validator.max_rows == 25
+    # SQLite accepts backtick identifiers and LIMIT <= max_rows
+    assert orch.validator.validate("SELECT `FirstName` FROM `Patients` LIMIT 10") is True
+    # SQLite rejects T-SQL TOP syntax
+    with pytest.raises(SecurityError):
+        orch.validator.validate("SELECT TOP 10 FirstName FROM Patients")
+    # Enforces forwarded max_rows=25
+    with pytest.raises(SecurityError):
+        orch.validator.validate("SELECT FirstName FROM Patients LIMIT 50")
+
+
+def test_orchestrator_wires_tsql_dialect_and_max_rows_to_validator(
+    orchestrator_mocks,
+):
+    """Default SQLValidator receives tsql dialect and max_rows for SQL Server."""
+    schema_elements = [
+        SchemaElement(name="Patients", type="table"),
+        SchemaElement(
+            name="Patients.FirstName",
+            type="column",
+            metadata={"table": "Patients"},
+        ),
+    ]
+    orchestrator_mocks["prompt_builder"] = PromptBuilder(dialect="T-SQL")
+    orchestrator_mocks["query_executor"].pool.config = DatabaseConfig(
+        host="localhost",
+        database="MedicalDB",
+        username="readonly",
+        password="secret",
+        type="sqlserver",
+        max_rows=50,
+    )
+    orchestrator_mocks["query_executor"].pool.get_adapter().get_schema.return_value = (
+        schema_elements
+    )
+
+    orch = RAGOrchestrator(**orchestrator_mocks)
+
+    assert orch.validator.dialect == "tsql"
+    assert orch.validator.max_rows == 50
+    # T-SQL accepts TOP N <= max_rows
+    assert orch.validator.validate("SELECT TOP 10 FirstName FROM Patients") is True
+    # Enforces forwarded max_rows=50
+    with pytest.raises(SecurityError):
+        orch.validator.validate("SELECT TOP 100 FirstName FROM Patients")

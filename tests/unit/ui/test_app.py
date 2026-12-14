@@ -2,10 +2,12 @@
 Unit tests for Streamlit UI application (src/ui/app.py).
 """
 import importlib
+import json
 import os
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+from pydantic import SecretStr
 import pytest
 
 from src.core.config import AppConfig, SecurityConfig
@@ -60,6 +62,8 @@ def test_verify_credentials_fail_closed_when_unconfigured():
 def test_verify_credentials_token_auth():
     """Token authentication uses constant-time comparison and accepts valid token."""
     sec = SecurityConfig(auth_enabled=True, auth_token="super-secret-token")
+    assert isinstance(sec.auth_token, SecretStr)
+    assert "super-secret-token" not in str(sec.model_dump())
     assert ui_app.is_auth_configured(sec) is True
     assert ui_app.verify_credentials(sec, token="super-secret-token") is True
     assert ui_app.verify_credentials(sec, token="  super-secret-token  ") is True
@@ -74,6 +78,8 @@ def test_verify_credentials_basic_auth():
         auth_username="analyst",
         auth_password="strong-password!",
     )
+    assert isinstance(sec.auth_password, SecretStr)
+    assert "strong-password!" not in str(sec.model_dump())
     assert ui_app.is_auth_configured(sec) is True
     assert (
         ui_app.verify_credentials(
@@ -251,11 +257,12 @@ def test_get_orchestrator_skips_cwd_schema_json_unless_configured(tmp_path):
 
 
 def test_get_orchestrator_uses_explicit_schema_json_path(tmp_path):
-    """Explicit SCHEMA_JSON_PATH passes SQLValidator directly into RAGOrchestrator."""
+    """Explicit SCHEMA_JSON_PATH passes dialect and max_rows into SQLValidator."""
     ui_app.get_orchestrator.clear()
     schema_file = tmp_path / "custom_schema.json"
     schema_file.write_text("{}", encoding="utf-8")
     app_cfg = _make_app_config(SecurityConfig(auth_enabled=False))
+    app_cfg.database.max_rows = 250
 
     with patch.dict(os.environ, {"SCHEMA_JSON_PATH": str(schema_file)}, clear=True), \
          patch.object(ui_app, "load_app_config", return_value=app_cfg), \
@@ -271,11 +278,81 @@ def test_get_orchestrator_uses_explicit_schema_json_path(tmp_path):
          patch.object(ui_app, "RAGOrchestrator") as mock_orch_cls:
         ui_app.get_orchestrator()
 
-    mock_validator_cls.assert_called_once_with(schema_json_path=str(schema_file))
+    mock_validator_cls.assert_called_once_with(
+        schema_json_path=str(schema_file),
+        dialect="sqlite",
+        max_rows=250,
+    )
     assert (
         mock_orch_cls.call_args.kwargs["validator"]
         is mock_validator_cls.return_value
     )
+    ui_app.get_orchestrator.clear()
+
+
+@pytest.mark.parametrize(
+    "db_type,expected_dialect,max_rows",
+    [
+        ("sqlite", "sqlite", 20),
+        ("sqlserver", "tsql", 40),
+    ],
+)
+def test_get_orchestrator_schema_validator_dialect_and_max_rows_behavior(
+    tmp_path, db_type, expected_dialect, max_rows
+):
+    """SQLValidator built by get_orchestrator enforces active dialect and max_rows."""
+    ui_app.get_orchestrator.clear()
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text(
+        json.dumps(
+            {"Patients": {"columns": [{"name": "FirstName", "type": "TEXT"}]}}
+        ),
+        encoding="utf-8",
+    )
+    app_cfg = AppConfig(
+        database=DatabaseConfig(
+            host="localhost",
+            port=1433,
+            database="demo.db",
+            username="readonly_user",
+            password="secret",
+            type=db_type,
+            max_rows=max_rows,
+        ),
+        llm=LLMConfig(model_name="sqlcoder:7b"),
+        rag=RAGConfig(),
+        logging={},
+        security=SecurityConfig(auth_enabled=False),
+    )
+
+    with patch.dict(os.environ, {"SCHEMA_JSON_PATH": str(schema_file)}, clear=True), \
+         patch.object(ui_app, "load_app_config", return_value=app_cfg), \
+         patch.object(ui_app, "ConnectionPool"), \
+         patch.object(ui_app, "QueryExecutor"), \
+         patch.object(ui_app, "OllamaClient"), \
+         patch.object(ui_app, "EmbeddingService"), \
+         patch.object(ui_app, "VectorStore"), \
+         patch.object(ui_app, "ContextRetriever"), \
+         patch.object(ui_app, "PromptBuilder"), \
+         patch.object(ui_app, "SQLParser"), \
+         patch.object(ui_app, "RAGOrchestrator") as mock_orch_cls:
+        ui_app.get_orchestrator()
+
+    validator = mock_orch_cls.call_args.kwargs["validator"]
+    assert validator.dialect == expected_dialect
+    assert validator.max_rows == max_rows
+
+    if expected_dialect == "sqlite":
+        assert validator.validate("SELECT `FirstName` FROM `Patients` LIMIT 10") is True
+        with pytest.raises(SecurityError):
+            validator.validate("SELECT TOP 10 FirstName FROM Patients")
+        with pytest.raises(SecurityError):
+            validator.validate("SELECT FirstName FROM Patients LIMIT 25")
+    else:
+        assert validator.validate("SELECT TOP 10 FirstName FROM Patients") is True
+        with pytest.raises(SecurityError):
+            validator.validate("SELECT TOP 50 FirstName FROM Patients")
+
     ui_app.get_orchestrator.clear()
 
 

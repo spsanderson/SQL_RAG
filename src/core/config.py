@@ -9,8 +9,14 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Match, Optional, Type
 
-import yaml
-from pydantic import BaseModel, Field, ValidationError as PydanticValidationError, model_validator
+import yaml  # type: ignore[import-untyped]
+from pydantic import (
+    BaseModel,
+    Field,
+    SecretStr,
+    ValidationError as PydanticValidationError,
+    model_validator,
+)
 
 from ..database.models import DatabaseConfig
 from ..llm.models import LLMConfig
@@ -56,7 +62,7 @@ class SecurityConfig(BaseModel):
         default="local",
         description="Authentication provider identifier",
     )
-    auth_token: Optional[str] = Field(
+    auth_token: Optional[SecretStr] = Field(
         default=None,
         repr=False,
         description="Bearer/static authentication token",
@@ -65,7 +71,7 @@ class SecurityConfig(BaseModel):
         default=None,
         description="Basic authentication username",
     )
-    auth_password: Optional[str] = Field(
+    auth_password: Optional[SecretStr] = Field(
         default=None,
         repr=False,
         description="Basic authentication password",

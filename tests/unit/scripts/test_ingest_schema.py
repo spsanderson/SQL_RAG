@@ -178,7 +178,7 @@ def test_ingest_cli_allows_empty_password_for_sqlite_and_empty_db_port(
     mock_ingest.assert_called_once()
     db_cfg, rag_cfg = mock_ingest.call_args[0]
     assert db_cfg.type == "SQLite"
-    assert db_cfg.password == ""
+    assert db_cfg.password.get_secret_value() == ""
     assert db_cfg.port == 1433
     assert rag_cfg.persist_directory == str(tmp_path / "vec")
 

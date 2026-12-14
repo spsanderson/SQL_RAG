@@ -54,6 +54,7 @@ line_length = 88
 [tool.mypy]
 python_version = "3.9"
 plugins = ["pydantic.mypy"]
+explicit_package_bases = true
 ignore_missing_imports = true
 warn_unused_ignores = true
 

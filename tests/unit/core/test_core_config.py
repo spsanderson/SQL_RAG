@@ -28,6 +28,8 @@ def test_load_config_defaults():
         # logging.yaml must have top-level root, not loggers.root
         assert "root" in config.logging
         assert "root" not in config.logging.get("loggers", {})
+        # src logger defaults to INFO so DEBUG SQL/prompt logs stay off by default
+        assert config.logging["loggers"]["src"]["level"] == "INFO"
 
 
 def test_load_config_sqlite_does_not_overlay_sql_server():
@@ -49,7 +51,7 @@ def test_load_config_sqlite_does_not_overlay_sql_server():
 
 
 def test_load_config_security_env_vars():
-    """SecurityConfig picks up auth env vars cleanly."""
+    """SecurityConfig picks up auth env vars as SecretStr without leaking plaintext."""
     env_vars = {
         "DB_TYPE": "sqlite",
         "DB_NAME": "demo.db",
@@ -61,11 +63,17 @@ def test_load_config_security_env_vars():
         config = load_config()
         assert isinstance(config.security, SecurityConfig)
         assert config.security.auth_enabled is True
-        assert config.security.auth_token == "tok-123"
+        assert isinstance(config.security.auth_token, SecretStr)
+        assert config.security.auth_token.get_secret_value() == "tok-123"
         assert config.security.auth_username == "clinician"
-        assert config.security.auth_password == "pw-secret"
+        assert isinstance(config.security.auth_password, SecretStr)
+        assert config.security.auth_password.get_secret_value() == "pw-secret"
         assert "tok-123" not in repr(config.security)
         assert "pw-secret" not in repr(config.security)
+        assert "tok-123" not in str(config.security.model_dump())
+        assert "pw-secret" not in str(config.security.model_dump())
+        assert "tok-123" not in config.security.model_dump_json()
+        assert "pw-secret" not in config.security.model_dump_json()
 
 
 def test_load_config_streamlit_token_fallback():
@@ -77,7 +85,8 @@ def test_load_config_streamlit_token_fallback():
     }
     with patch.dict(os.environ, env_vars, clear=True):
         config = load_config()
-        assert config.security.auth_token == "st-tok-999"
+        assert isinstance(config.security.auth_token, SecretStr)
+        assert config.security.auth_token.get_secret_value() == "st-tok-999"
 
 
 def test_load_config_file_with_env_substitution(tmp_path):

@@ -30,6 +30,6 @@ logging:
 
   loggers:
     src:
-      level: DEBUG
+      level: INFO
       handlers: [console, file]
       propagate: false

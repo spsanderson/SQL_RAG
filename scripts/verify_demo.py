@@ -25,7 +25,6 @@ def verify():
     db_name = "demo.db"
     db_config = DatabaseConfig(
         host="localhost",
-        port=0,
         database=db_name,
         username="",
         password="",

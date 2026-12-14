@@ -53,9 +53,44 @@ class RAGOrchestrator:
             self.validator = validator
         else:
             schema = self.query_executor.pool.get_adapter().get_schema()
-            self.validator = SQLValidator(schema)
+            self.validator = SQLValidator(
+                schema,
+                dialect=self._resolve_validator_dialect(),
+                max_rows=self._resolve_validator_max_rows(),
+            )
 
         self._sync_executor_validator()
+
+    def _resolve_validator_dialect(self) -> str:
+        """Derive the sqlglot dialect from prompt_builder or database config."""
+        pb_dialect = getattr(self.prompt_builder, "dialect", None)
+        if isinstance(pb_dialect, str) and "sqlite" in pb_dialect.lower():
+            return "sqlite"
+
+        pool = getattr(self.query_executor, "pool", None)
+        if pool is None:
+            pool = getattr(self.query_executor, "connection_pool", None)
+        config = getattr(pool, "config", None) if pool is not None else None
+        db_type = getattr(config, "type", None) if config is not None else None
+        if isinstance(db_type, str) and db_type.strip().lower() == "sqlite":
+            return "sqlite"
+
+        return "tsql"
+
+    def _resolve_validator_max_rows(self) -> int:
+        """Derive max_rows from database config, defaulting to 10000."""
+        pool = getattr(self.query_executor, "pool", None)
+        if pool is None:
+            pool = getattr(self.query_executor, "connection_pool", None)
+        config = getattr(pool, "config", None) if pool is not None else None
+        max_rows = getattr(config, "max_rows", None) if config is not None else None
+        if (
+            isinstance(max_rows, int)
+            and not isinstance(max_rows, bool)
+            and max_rows > 0
+        ):
+            return max_rows
+        return 10000
 
     def _sync_executor_validator(self) -> None:
         """Attach validator to QueryExecutor when supported (defense-in-depth)."""

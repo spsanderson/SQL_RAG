@@ -46,11 +46,21 @@ def load_app_config() -> AppConfig:
     return load_config(config_path)
 
 
+def _extract_secret(secret: Any) -> str:
+    """Safely extract plaintext string from an Optional[SecretStr] or str."""
+    if secret is None:
+        return ""
+    if hasattr(secret, "get_secret_value"):
+        return str(secret.get_secret_value())
+    return str(secret)
+
+
 def is_auth_configured(security_config: SecurityConfig) -> bool:
     """Return True if either a token or username+password pair is configured."""
-    has_token = bool(security_config.auth_token)
+    has_token = bool(_extract_secret(security_config.auth_token))
     has_basic = bool(
-        security_config.auth_username and security_config.auth_password
+        security_config.auth_username
+        and _extract_secret(security_config.auth_password)
     )
     return has_token or has_basic
 
@@ -72,19 +82,21 @@ def verify_credentials(
     if not is_auth_configured(security_config):
         return False
 
-    if token is not None and security_config.auth_token:
+    expected_token = _extract_secret(security_config.auth_token)
+    if token is not None and expected_token:
         provided_token = token.strip()
         if provided_token and hmac.compare_digest(
             provided_token.encode("utf-8"),
-            security_config.auth_token.encode("utf-8"),
+            expected_token.encode("utf-8"),
         ):
             return True
 
+    expected_password = _extract_secret(security_config.auth_password)
     if (
         username is not None
         and password is not None
         and security_config.auth_username
-        and security_config.auth_password
+        and expected_password
     ):
         user_ok = hmac.compare_digest(
             username.strip().encode("utf-8"),
@@ -92,7 +104,7 @@ def verify_credentials(
         )
         pass_ok = hmac.compare_digest(
             password.encode("utf-8"),
-            security_config.auth_password.encode("utf-8"),
+            expected_password.encode("utf-8"),
         )
         if user_ok and pass_ok:
             return True
@@ -135,8 +147,10 @@ def require_authentication(app_config: AppConfig) -> bool:
         return False
 
     st.subheader("Sign In Required")
-    has_token = bool(security.auth_token)
-    has_basic = bool(security.auth_username and security.auth_password)
+    has_token = bool(_extract_secret(security.auth_token))
+    has_basic = bool(
+        security.auth_username and _extract_secret(security.auth_password)
+    )
 
     with st.form("auth_form"):
         token_input: Optional[str] = None
@@ -242,7 +256,14 @@ def get_orchestrator() -> RAGOrchestrator:
             raise ConfigurationError(
                 f"Configured SCHEMA_JSON_PATH does not exist: {schema_json_path}"
             )
-        validator = SQLValidator(schema_json_path=schema_json_path)
+        validator_dialect = (
+            "sqlite" if app_config.database.type.lower() == "sqlite" else "tsql"
+        )
+        validator = SQLValidator(
+            schema_json_path=schema_json_path,
+            dialect=validator_dialect,
+            max_rows=app_config.database.max_rows,
+        )
         logger.info("Loaded schema validation from %s", schema_json_path)
 
     return RAGOrchestrator(

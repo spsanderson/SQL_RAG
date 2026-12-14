@@ -107,7 +107,6 @@ def main(argv: Optional[List[str]] = None) -> None:
     print("\nIngesting schema into RAG system...")
     db_config = DatabaseConfig(
         host="localhost",
-        port=0,
         database=args.db_name,
         username="",
         password="",
