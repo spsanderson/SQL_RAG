@@ -1,12 +1,13 @@
 # Ollama LLM Configuration
 ollama:
   # Connection settings
-  base_url: http://localhost:11434
+  base_url: ${OLLAMA_BASE_URL:http://localhost:11434}
   timeout: 45 # seconds
+  local_only: true # HIPAA/PHI mandate: disallow external :cloud models
 
   # Model settings
   model:
-    name: qwen3-coder-next:cloud #hf.co/defog/sqlcoder-7b-2:Q5_K_M
+    name: ${OLLAMA_MODEL:sqlcoder:7b}
     alternative: codellama:7b
 
     # Generation parameters
