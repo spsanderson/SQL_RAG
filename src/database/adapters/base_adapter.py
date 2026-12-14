@@ -31,7 +31,7 @@ class BaseAdapter(ABC):
         self,
         query: str,
         params: Optional[Dict[str, Any]] = None,
-        timeout: Optional[int] = None
+        timeout: Optional[int] = None,
     ) -> QueryResult:
         """Execute a SQL query and return the result."""
         ...
@@ -44,4 +44,9 @@ class BaseAdapter(ABC):
     @abstractmethod
     def validate_connection(self) -> bool:
         """Validate that the connection is working."""
+        ...
+
+    @abstractmethod
+    def dispose(self) -> None:
+        """Dispose of any underlying database connections and pools."""
         ...
