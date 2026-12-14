@@ -3,7 +3,7 @@ rag:
   # Vector store settings
   vector_store:
     provider: chromadb
-    persist_directory: ./data/vector_db
+    persist_directory: ${RAG_PERSIST_DIRECTORY:./data/vector_db}
     collection_name: sql_schema
 
     # Embedding settings

@@ -4,6 +4,9 @@ security:
   auth:
     enabled: true
     provider: "local" # or "sso"
+    token: ${APP_AUTH_TOKEN:}
+    username: ${APP_AUTH_USERNAME:}
+    password: ${APP_AUTH_PASSWORD:}
 
   # Authorization
   rbac:
