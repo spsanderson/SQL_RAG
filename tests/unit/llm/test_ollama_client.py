@@ -25,13 +25,13 @@ def test_llm_config_defaults_and_bounds():
     cfg = LLMConfig()
     assert cfg.model_name == "sqlcoder:7b"
     assert cfg.local_only is True
-    assert cfg.chat_model == "qwen2.5-coder"
+    assert cfg.chat_model == "qwen2.5-coder:1.5b"
     assert cfg.use_chat is False
     model_names = {entry["name"]: entry["mode"] for entry in cfg.available_models}
     assert model_names == {
         "sqlcoder:7b": "generate",
         "codellama:7b": "generate",
-        "qwen2.5-coder": "chat",
+        "qwen2.5-coder:1.5b": "chat",
     }
 
     with pytest.raises(PydanticValidationError):
@@ -249,13 +249,13 @@ def test_ollama_yaml_keeps_sqlcoder_default_and_adds_qwen_chat_option():
     assert ollama_conf["local_only"] is True
     model_conf = ollama_conf["model"]
     assert model_conf["name"] == "${OLLAMA_MODEL:sqlcoder:7b}"
-    assert model_conf["chat_model"] == "${OLLAMA_CHAT_MODEL:qwen2.5-coder}"
+    assert model_conf["chat_model"] == "${OLLAMA_CHAT_MODEL:qwen2.5-coder:1.5b}"
     assert model_conf["use_chat"] is False
     available = {m["name"]: m["mode"] for m in model_conf["available_models"]}
     assert available == {
         "sqlcoder:7b": "generate",
         "codellama:7b": "generate",
-        "qwen2.5-coder": "chat",
+        "qwen2.5-coder:1.5b": "chat",
     }
 
 

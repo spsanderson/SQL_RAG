@@ -21,7 +21,7 @@ class LLMConfig(BaseModel):
         description="Name of the model to use",
     )
     chat_model: Optional[str] = Field(
-        default="qwen2.5-coder",
+        default="qwen2.5-coder:1.5b",
         description="Available chat-tuned local model name for /api/chat",
     )
     use_chat: bool = Field(
@@ -32,7 +32,7 @@ class LLMConfig(BaseModel):
         default_factory=lambda: [
             {"name": "sqlcoder:7b", "mode": "generate"},
             {"name": "codellama:7b", "mode": "generate"},
-            {"name": "qwen2.5-coder", "mode": "chat"},
+            {"name": "qwen2.5-coder:1.5b", "mode": "chat"},
         ],
         description="Configured local Ollama model options",
     )

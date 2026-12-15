@@ -32,9 +32,11 @@ class PromptBuilder:
 
     _DIALECT_RULES: Dict[str, str] = {
         "T-SQL": (
-            "Use T-SQL syntax. Always bound non-aggregate result sets with "
-            "SELECT TOP {default_limit} ... . Use square brackets "
-            "[identifier] for identifiers if needed. "
+            "Use T-SQL syntax. Always include SELECT TOP {default_limit} ... on "
+            "every query that can return multiple rows (including GROUP BY "
+            "aggregations); only single-row scalar aggregates without GROUP BY "
+            "may omit TOP. Use square brackets [identifier] for identifiers if "
+            "needed. "
             "Date math: use GETDATE(), CAST(GETDATE() AS DATE), "
             "DATEADD(day, -N, CAST(GETDATE() AS DATE)), and "
             "DATEDIFF(day, start_col, end_col). "
@@ -44,8 +46,10 @@ class PromptBuilder:
             "and include all non-aggregated SELECT columns in GROUP BY."
         ),
         "SQLite": (
-            "Use SQLite syntax. Always bound non-aggregate result sets with "
-            "SELECT ... LIMIT {default_limit}. Use double quotes "
+            "Use SQLite syntax. Always include SELECT ... LIMIT {default_limit} "
+            "on every query that can return multiple rows (including GROUP BY "
+            "aggregations); only single-row scalar aggregates without GROUP BY "
+            "may omit LIMIT. Use double quotes "
             '"identifier" for identifiers if needed. '
             "Date math: use date('now'), date('now', '-N days'), "
             "datetime('now', '-N hours'), strftime('%Y-%m', col), and "
@@ -56,8 +60,10 @@ class PromptBuilder:
             "ratios, and include all non-aggregated SELECT columns in GROUP BY."
         ),
         "PostgreSQL": (
-            "Use PostgreSQL syntax. Always bound non-aggregate result sets "
-            "with SELECT ... LIMIT {default_limit}. Use double quotes "
+            "Use PostgreSQL syntax. Always include SELECT ... LIMIT "
+            "{default_limit} on every query that can return multiple rows "
+            "(including GROUP BY aggregations); only single-row scalar "
+            "aggregates without GROUP BY may omit LIMIT. Use double quotes "
             '"identifier" for identifiers if needed. '
             "Date math: use CURRENT_DATE, NOW() - INTERVAL 'N days', "
             "DATE_TRUNC('month', col), and AGE(end_col, start_col). "
@@ -68,8 +74,10 @@ class PromptBuilder:
             "GROUP BY."
         ),
         "MySQL": (
-            "Use MySQL syntax. Always bound non-aggregate result sets with "
-            "SELECT ... LIMIT {default_limit}. Use backticks `identifier` "
+            "Use MySQL syntax. Always include SELECT ... LIMIT {default_limit} "
+            "on every query that can return multiple rows (including GROUP BY "
+            "aggregations); only single-row scalar aggregates without GROUP BY "
+            "may omit LIMIT. Use backticks `identifier` "
             "for identifiers if needed. "
             "Date math: use CURDATE(), NOW(), "
             "DATE_SUB(CURDATE(), INTERVAL N DAY), "

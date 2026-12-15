@@ -262,6 +262,20 @@ def test_dialect_rules_include_date_math_and_aggregation_idioms(
         assert substr in prompt
 
 
+@pytest.mark.parametrize("dialect", ["T-SQL", "SQLite", "PostgreSQL", "MySQL"])
+def test_dialect_rules_require_limit_on_group_by_aggregations(dialect):
+    """Dialect rules align with SQLValidator: GROUP BY aggregations must include TOP/LIMIT."""
+    builder = PromptBuilder(dialect=dialect, default_limit=50)
+    rules = builder.get_dialect_rules()
+    assert "non-aggregate result sets" not in rules.lower()
+    assert "group by aggregations" in rules.lower()
+    assert "scalar" in rules.lower()
+    if dialect == "T-SQL":
+        assert "TOP 50" in rules
+    else:
+        assert "LIMIT 50" in rules
+
+
 def test_get_dialect_rules_supports_override_and_rejects_invalid():
     """get_dialect_rules supports dialect override aliases and rejects unknown ones."""
     builder = PromptBuilder(dialect="T-SQL", default_limit=50)
