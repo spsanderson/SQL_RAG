@@ -37,6 +37,104 @@ logger = get_logger(__name__)
 
 _DEFAULT_SCHEMA_PREFIXES: Tuple[str, ...] = ("DBO.", "MAIN.")
 
+_META_DB_AND_TABLES_RE = re.compile(
+    r"^(?:"
+    r"(?:what|which)\s+(?:are\s+(?:all\s+)?(?:the\s+)?)?"
+    r"(?:available\s+|existing\s+|accessible\s+)?"
+    r"(?:databases?\s+(?:and|or|/|&)\s+(?:tables?|views?)"
+    r"|(?:tables?|views?)\s+(?:and|or|/|&)\s+databases?)"
+    r"(?:\s+(?:(?:are\s+)?(?:available|accessible|present|configured|here|there)"
+    r"|exist|exists|do\s+(?:i|we|you)\s+have"
+    r"|can\s+(?:i|we)\s+(?:use|query|access|see|explore)))?"
+    r"|(?:list|show|display|get|give\s+me)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+    r"(?:available\s+|existing\s+|accessible\s+)?"
+    r"(?:databases?\s+(?:and|or|/|&)\s+(?:tables?|views?)"
+    r"|(?:tables?|views?)\s+(?:and|or|/|&)\s+databases?)"
+    r")$",
+    re.IGNORECASE,
+)
+
+_META_TABLES_RE = re.compile(
+    r"^(?:"
+    r"(?:list|show|display|get|give\s+me)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+    r"(?:available\s+|existing\s+|accessible\s+)?(?:database\s+)?"
+    r"(?:tables?\s+(?:and|or|&)\s+views?|views?\s+(?:and|or|&)\s+tables?|tables?|views?)"
+    r"(?:\s+(?:in|of|from)\s+(?:this|the|my|our)?\s*(?:database|db|schema))?"
+    r"|(?:what|which)\s+(?:are\s+(?:all\s+)?(?:the\s+)?)?"
+    r"(?:available\s+|existing\s+|accessible\s+)?(?:database\s+)?"
+    r"(?:tables?\s+(?:and|or|&)\s+views?|views?\s+(?:and|or|&)\s+tables?|tables?|views?)"
+    r"(?:\s+(?:(?:are\s+)?(?:available|accessible|present|configured|here|there)"
+    r"|exist|exists|do\s+(?:i|we|you)\s+have"
+    r"|(?:are\s+)?in\s+(?:this|the|my|our)\s+(?:database|db|schema)"
+    r"|can\s+(?:i|we)\s+(?:use|query|access|see|explore)))?"
+    r"|how\s+many\s+(?:database\s+)?"
+    r"(?:tables?\s+(?:and|or|&)\s+views?|views?\s+(?:and|or|&)\s+tables?|tables?|views?)"
+    r"\s+(?:are\s+(?:available|there|present|in\s+(?:this|the|my|our)\s+(?:database|db|schema))"
+    r"|exist|do\s+(?:i|we|you)\s+have)"
+    r")$",
+    re.IGNORECASE,
+)
+
+_META_DATABASES_RE = re.compile(
+    r"^(?:"
+    r"(?:list|show|display|get|give\s+me)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+    r"(?:available\s+|connected\s+|current\s+)?(?:databases?|dbs?)(?:\s+names?)?"
+    r"|(?:what|which)\s+(?:are\s+(?:all\s+)?(?:the\s+)?|is\s+(?:the\s+)?)?"
+    r"(?:available\s+|connected\s+|current\s+)?(?:databases?|dbs?)(?:\s+names?)?"
+    r"(?:\s+(?:(?:are|is)\s+(?:available|connected|accessible|configured|this)"
+    r"|exist|exists"
+    r"|(?:am\s+i|are\s+we)\s+(?:connected\s+to|using)"
+    r"|do\s+(?:i|we|you)\s+have"
+    r"|can\s+(?:i|we)\s+(?:use|query|access|see)))?"
+    r")$",
+    re.IGNORECASE,
+)
+
+_META_SCHEMA_RE = re.compile(
+    r"^(?:"
+    r"(?:list|show|display|describe|get|inspect|give\s+me)\s+(?:me\s+)?"
+    r"(?:all\s+)?(?:the\s+)?(?:available\s+|full\s+|current\s+)?"
+    r"(?:(?:database|db)\s+)?schemas?"
+    r"|(?:describe|inspect)\s+(?:this|the|my|our)\s+(?:database|db)"
+    r"|(?:what|which)\s+(?:is\s+(?:the\s+)?|are\s+(?:the\s+)?)?"
+    r"(?:(?:database|db)\s+)?schemas?"
+    r"(?:\s+(?:looks?\s+like|(?:is|are)\s+available|do\s+(?:i|we|you)\s+have))?"
+    r"|(?:what|which)\s+(?:tables?\s+(?:and|&)\s+columns?|columns?\s+(?:and|&)\s+tables?)"
+    r"(?:\s+(?:are\s+(?:available|in\s+(?:this|the|my|our)\s+(?:database|db))"
+    r"|exist|do\s+(?:i|we|you)\s+have))?"
+    r"|(?:list|show|display|get)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+    r"(?:tables?\s+(?:and|&)\s+columns?|columns?\s+(?:and|&)\s+tables?)"
+    r"|what(?:'s|\s+is)\s+in\s+(?:this|the|my|our)\s+(?:database|db)"
+    r")$",
+    re.IGNORECASE,
+)
+
+_META_COLUMNS_EXPLICIT_RE = re.compile(
+    r"^(?:"
+    r"(?:list|show|display|get|give\s+me)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+    r"(?:columns?|fields?|attributes?)\s+(?:in|of|for|from|on)\s+"
+    r"(?:(?:the\s+)?(?:table|view)\s+|the\s+)?"
+    r"(?P<t1>[\"`\[\]]?[A-Za-z_][A-Za-z0-9_.]*[\"`\[\]]?)(?:\s+(?:table|view))?"
+    r"|(?:what|which)\s+(?:are\s+(?:all\s+)?(?:the\s+)?)?"
+    r"(?:columns?|fields?|attributes?)\s+"
+    r"(?:(?:are\s+)?(?:in|of|for|on)\s+|does\s+)"
+    r"(?:(?:the\s+)?(?:table|view)\s+|the\s+)?"
+    r"(?P<t2>[\"`\[\]]?[A-Za-z_][A-Za-z0-9_.]*[\"`\[\]]?)(?:\s+(?:table|view))?"
+    r"(?:\s+have)?"
+    r"|(?:describe|inspect)\s+(?:the\s+)?(?:table|view)\s+"
+    r"(?P<t3>[\"`\[\]]?[A-Za-z_][A-Za-z0-9_.]*[\"`\[\]]?)"
+    r"|(?:show|what\s+is)\s+(?:the\s+)?schema\s+(?:of|for)\s+"
+    r"(?:(?:the\s+)?(?:table|view)\s+|the\s+)?"
+    r"(?P<t4>[\"`\[\]]?[A-Za-z_][A-Za-z0-9_.]*[\"`\[\]]?)(?:\s+(?:table|view))?"
+    r")$",
+    re.IGNORECASE,
+)
+
+_META_DESCRIBE_BARE_RE = re.compile(
+    r"^(?:describe|inspect)\s+(?P<table>[\"`\[\]]?[A-Za-z_][A-Za-z0-9_.]*[\"`\[\]]?)$",
+    re.IGNORECASE,
+)
+
 
 class RAGOrchestrator:
     """Orchestrates the RAG flow: Retrieve -> Generate -> Validate -> Execute -> Synthesize."""
@@ -216,6 +314,480 @@ class RAGOrchestrator:
             return text[:max_chars]
         return text[: max_chars - len(suffix)].rstrip() + suffix
 
+    @staticmethod
+    def _normalize_metadata_question(user_question: str) -> str:
+        """Normalize a user question for anchored metadata-intent matching."""
+        if not isinstance(user_question, str):
+            return ""
+        text = re.sub(r"\s+", " ", user_question.strip())
+        text = text.rstrip("?!.").strip()
+        prev = None
+        while prev != text:
+            prev = text
+            text = re.sub(
+                r"^(?:please|can\s+you|could\s+you|would\s+you|tell\s+me|"
+                r"let\s+me\s+know)\s+",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+        return text
+
+    @classmethod
+    def _detect_metadata_intent(
+        cls, user_question: str
+    ) -> Optional[Dict[str, Any]]:
+        """Detect pure schema/metadata discovery questions without false positives."""
+        normalized = cls._normalize_metadata_question(user_question)
+        if not normalized or len(normalized) > 160:
+            return None
+
+        if _META_DB_AND_TABLES_RE.match(normalized):
+            return {"kind": "tables", "table": None, "strict_table": False}
+
+        if _META_TABLES_RE.match(normalized):
+            return {"kind": "tables", "table": None, "strict_table": False}
+
+        if _META_DATABASES_RE.match(normalized):
+            return {"kind": "databases", "table": None, "strict_table": False}
+
+        if _META_SCHEMA_RE.match(normalized):
+            return {"kind": "schema", "table": None, "strict_table": False}
+
+        col_match = _META_COLUMNS_EXPLICIT_RE.match(normalized)
+        if col_match:
+            raw_table = (
+                col_match.group("t1")
+                or col_match.group("t2")
+                or col_match.group("t3")
+                or col_match.group("t4")
+                or ""
+            )
+            cleaned_table = raw_table.strip().strip('"`[]')
+            if cleaned_table:
+                return {
+                    "kind": "columns",
+                    "table": cleaned_table,
+                    "strict_table": False,
+                }
+
+        bare_match = _META_DESCRIBE_BARE_RE.match(normalized)
+        if bare_match:
+            cleaned_table = bare_match.group("table").strip().strip('"`[]')
+            if cleaned_table:
+                return {
+                    "kind": "columns",
+                    "table": cleaned_table,
+                    "strict_table": True,
+                }
+
+        return None
+
+    def _get_safe_database_info(self) -> Tuple[str, str]:
+        """Return sanitized (database_display_name, dialect_display_name)."""
+        pool = self._get_executor_pool()
+        config = getattr(pool, "config", None) if pool is not None else None
+
+        db_name = "configured database"
+        raw_db = getattr(config, "database", None) if config is not None else None
+        if isinstance(raw_db, str) and raw_db.strip():
+            cleaned = raw_db.strip().replace("\\", "/").rstrip("/")
+            basename = cleaned.rsplit("/", 1)[-1].strip()
+            if basename:
+                db_name = basename
+
+        db_type = ""
+        pb_dialect = getattr(self.prompt_builder, "dialect", None)
+        if isinstance(pb_dialect, str) and pb_dialect.strip():
+            db_type = pb_dialect.strip()
+        else:
+            raw_type = getattr(config, "type", None) if config is not None else None
+            if isinstance(raw_type, str) and raw_type.strip():
+                type_map = {
+                    "sqlite": "SQLite",
+                    "sqlite3": "SQLite",
+                    "sqlserver": "T-SQL",
+                    "mssql": "T-SQL",
+                    "tsql": "T-SQL",
+                    "t-sql": "T-SQL",
+                    "postgresql": "PostgreSQL",
+                    "postgres": "PostgreSQL",
+                    "mysql": "MySQL",
+                }
+                db_type = type_map.get(raw_type.strip().lower(), raw_type.strip())
+        if not db_type:
+            db_type = "SQL"
+
+        return db_name, db_type
+
+    @staticmethod
+    def _table_key_variants(name: str) -> List[str]:
+        """Generate uppercase key variants handling default DBO./MAIN. prefixes."""
+        upper = name.strip().upper()
+        variants = [upper]
+        for prefix in _DEFAULT_SCHEMA_PREFIXES:
+            if upper.startswith(prefix):
+                variants.append(upper[len(prefix) :])
+            else:
+                variants.append(f"{prefix}{upper}")
+        return variants
+
+    def _collect_available_schema(
+        self, bypass_cache: bool = False
+    ) -> Tuple[List[Dict[str, Any]], Optional[Exception]]:
+        """
+        Collect available tables, views, and columns enforcing validator allowlist.
+
+        Never exposes tables or columns excluded from SQLValidator's allowlist.
+        """
+        entries_map: Dict[str, Dict[str, Any]] = {}
+        loader_error: Optional[Exception] = None
+
+        if self.schema_loader is not None:
+            try:
+                elements = (
+                    self.schema_loader.load_schema(force_refresh=True)
+                    if bypass_cache
+                    else self.schema_loader.load_schema()
+                )
+                if isinstance(elements, (list, tuple)):
+                    for element in elements:
+                        if not isinstance(element, SchemaElement):
+                            continue
+                        elem_type = (element.type or "").strip().lower()
+                        meta = element.metadata or {}
+                        if elem_type in ("table", "view"):
+                            name = element.name.strip()
+                            if name:
+                                entry = entries_map.setdefault(
+                                    name,
+                                    {
+                                        "name": name,
+                                        "object_type": elem_type,
+                                        "columns": [],
+                                    },
+                                )
+                                entry["object_type"] = elem_type
+                        elif elem_type == "column":
+                            table_name = meta.get("table")
+                            if isinstance(table_name, str):
+                                table_name = table_name.strip()
+                            else:
+                                table_name = ""
+                            if not table_name and "." in element.name:
+                                table_name = element.name.rsplit(".", 1)[0].strip()
+                            if not table_name:
+                                continue
+
+                            obj_type = str(meta.get("object_type") or "table").lower()
+                            if obj_type not in ("table", "view"):
+                                obj_type = "table"
+                            entry = entries_map.setdefault(
+                                table_name,
+                                {
+                                    "name": table_name,
+                                    "object_type": obj_type,
+                                    "columns": [],
+                                },
+                            )
+                            col_name = element.name.strip()
+                            prefix = f"{table_name}."
+                            if col_name.lower().startswith(prefix.lower()):
+                                col_name = col_name[len(prefix) :]
+                            elif "." in col_name:
+                                col_name = col_name.rsplit(".", 1)[-1]
+                            dtype = str(meta.get("dtype") or meta.get("type") or "")
+                            if col_name and all(
+                                existing_col != col_name
+                                for existing_col, _ in entry["columns"]
+                            ):
+                                entry["columns"].append((col_name, dtype))
+            except Exception as e:
+                loader_error = e
+                logger.warning(
+                    "Schema inspection lookup failed (%s)", type(e).__name__
+                )
+
+        val_tables = getattr(self.validator, "table_names", None)
+        val_col_map = getattr(self.validator, "column_map", None)
+        schema_provided = getattr(self.validator, "_schema_provided", None)
+
+        has_validator_tables = isinstance(
+            val_tables, (set, frozenset, list, tuple)
+        )
+        enforce_allowlist = has_validator_tables and (
+            schema_provided is True
+            or (schema_provided is None and len(val_tables) > 0)
+        )
+
+        allowed_table_keys = set()
+        if enforce_allowlist:
+            for tbl in val_tables:
+                if isinstance(tbl, str) and tbl.strip():
+                    for variant in self._table_key_variants(tbl):
+                        allowed_table_keys.add(variant)
+
+        entries: List[Dict[str, Any]] = []
+        if entries_map:
+            for entry in entries_map.values():
+                if enforce_allowlist:
+                    variants = self._table_key_variants(entry["name"])
+                    if not any(v in allowed_table_keys for v in variants):
+                        continue
+                    if isinstance(val_col_map, dict):
+                        allowed_cols = None
+                        for v in variants:
+                            candidate_cols = val_col_map.get(v)
+                            if isinstance(
+                                candidate_cols, (set, frozenset, list, tuple)
+                            ) and len(candidate_cols) > 0:
+                                allowed_cols = {
+                                    str(c).strip().upper()
+                                    for c in candidate_cols
+                                }
+                                break
+                        if allowed_cols is not None:
+                            entry = {
+                                "name": entry["name"],
+                                "object_type": entry["object_type"],
+                                "columns": [
+                                    (c, dt)
+                                    for c, dt in entry["columns"]
+                                    if c.strip().upper() in allowed_cols
+                                ],
+                            }
+                entries.append(entry)
+        elif enforce_allowlist:
+            for tbl in sorted(
+                (str(t).strip() for t in val_tables if isinstance(t, str) and t.strip()),
+                key=str.lower,
+            ):
+                cols: List[Tuple[str, str]] = []
+                if isinstance(val_col_map, dict):
+                    raw_cols = val_col_map.get(tbl.upper()) or val_col_map.get(tbl)
+                    if isinstance(raw_cols, (set, frozenset, list, tuple)):
+                        cols = [(str(c), "") for c in sorted(raw_cols, key=str.lower)]
+                entries.append({
+                    "name": tbl,
+                    "object_type": "table",
+                    "columns": cols,
+                })
+
+        return entries, loader_error
+
+    def _try_answer_metadata_question(
+        self,
+        user_question: str,
+        result: Dict[str, Any],
+        bypass_cache: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Answer database/table/schema discovery questions directly from metadata."""
+        intent = self._detect_metadata_intent(user_question)
+        if intent is None:
+            return None
+
+        inspect_start = time.monotonic()
+        entries, loader_error = self._collect_available_schema(
+            bypass_cache=bypass_cache
+        )
+        if not entries and loader_error is not None:
+            duration = time.monotonic() - inspect_start
+            result["steps"].append({
+                "name": "schema_inspection",
+                "duration": duration,
+                "intent": intent["kind"],
+                "error_type": type(loader_error).__name__,
+            })
+            result["status"] = "error"
+            result["error"] = (
+                f"Schema inspection failed: {type(loader_error).__name__}"
+            )
+            return result
+
+        db_name, db_type = self._get_safe_database_info()
+        intent_kind = str(intent["kind"])
+
+        tables = [e for e in entries if e["object_type"] == "table"]
+        views = [e for e in entries if e["object_type"] == "view"]
+
+        def _format_object_summary() -> str:
+            parts: List[str] = []
+            if tables:
+                names = ", ".join(e["name"] for e in tables)
+                parts.append(f"{len(tables)} available table(s): {names}")
+            if views:
+                names = ", ".join(e["name"] for e in views)
+                parts.append(f"{len(views)} view(s): {names}")
+            if not parts:
+                return "no available tables or views"
+            return " and ".join(parts)
+
+        columns: List[str]
+        rows: List[Dict[str, Any]]
+        answer_text: str
+
+        if intent_kind == "columns":
+            target = str(intent["table"] or "").strip()
+            target_variants = set(self._table_key_variants(target))
+            matched_entry: Optional[Dict[str, Any]] = None
+            for entry in entries:
+                if any(
+                    v in target_variants
+                    for v in self._table_key_variants(entry["name"])
+                ):
+                    matched_entry = entry
+                    break
+
+            if matched_entry is None:
+                if intent.get("strict_table"):
+                    return None
+                columns = ["database", "name", "type"]
+                rows = [
+                    {
+                        "database": db_name,
+                        "name": e["name"],
+                        "type": e["object_type"],
+                    }
+                    for e in entries
+                ]
+                if entries:
+                    avail_names = ", ".join(e["name"] for e in entries)
+                    answer_text = (
+                        f"Table or view '{target}' is not available in database "
+                        f"'{db_name}'. Available table(s)/view(s): {avail_names}."
+                    )
+                else:
+                    answer_text = (
+                        f"Table or view '{target}' is not available in database "
+                        f"'{db_name}'. No tables or views are currently available."
+                    )
+            else:
+                columns = ["table", "column", "data_type"]
+                entry_cols = matched_entry["columns"]
+                rows = [
+                    {
+                        "table": matched_entry["name"],
+                        "column": col_name,
+                        "data_type": dtype,
+                    }
+                    for col_name, dtype in entry_cols
+                ]
+                obj_label = (
+                    "View" if matched_entry["object_type"] == "view" else "Table"
+                )
+                if entry_cols:
+                    col_summary = ", ".join(
+                        f"{col} ({dt})" if dt else col for col, dt in entry_cols
+                    )
+                    answer_text = (
+                        f"{obj_label} '{matched_entry['name']}' in database "
+                        f"'{db_name}' has {len(entry_cols)} column(s): {col_summary}."
+                    )
+                else:
+                    answer_text = (
+                        f"{obj_label} '{matched_entry['name']}' in database "
+                        f"'{db_name}' has no exposed column metadata."
+                    )
+        elif intent_kind == "databases":
+            columns = ["database", "type", "table_count", "view_count", "tables"]
+            rows = [
+                {
+                    "database": db_name,
+                    "type": db_type,
+                    "table_count": len(tables),
+                    "view_count": len(views),
+                    "tables": ", ".join(e["name"] for e in entries),
+                }
+            ]
+            if entries:
+                answer_text = (
+                    f"Connected to database '{db_name}' ({db_type}) with "
+                    f"{_format_object_summary()}."
+                )
+            else:
+                answer_text = (
+                    f"Connected to database '{db_name}' ({db_type}). "
+                    "No tables or views are currently available."
+                )
+        elif intent_kind == "schema":
+            columns = ["database", "table", "object_type", "column", "data_type"]
+            rows = []
+            summary_items: List[str] = []
+            for entry in entries:
+                entry_cols = entry["columns"]
+                summary_items.append(
+                    f"{entry['name']} ({len(entry_cols)} column(s))"
+                )
+                if entry_cols:
+                    for col_name, dtype in entry_cols:
+                        rows.append({
+                            "database": db_name,
+                            "table": entry["name"],
+                            "object_type": entry["object_type"],
+                            "column": col_name,
+                            "data_type": dtype,
+                        })
+                else:
+                    rows.append({
+                        "database": db_name,
+                        "table": entry["name"],
+                        "object_type": entry["object_type"],
+                        "column": "",
+                        "data_type": "",
+                    })
+            if entries:
+                answer_text = (
+                    f"Database '{db_name}' ({db_type}) schema includes "
+                    f"{len(entries)} object(s): {', '.join(summary_items)}."
+                )
+            else:
+                answer_text = (
+                    f"Database '{db_name}' ({db_type}) has no available tables "
+                    "or views in the schema."
+                )
+        else:  # "tables"
+            columns = ["database", "name", "type", "column_count", "columns"]
+            rows = [
+                {
+                    "database": db_name,
+                    "name": entry["name"],
+                    "type": entry["object_type"],
+                    "column_count": len(entry["columns"]),
+                    "columns": ", ".join(col for col, _ in entry["columns"]),
+                }
+                for entry in entries
+            ]
+            if entries:
+                answer_text = (
+                    f"Database '{db_name}' ({db_type}) has "
+                    f"{_format_object_summary()}."
+                )
+            else:
+                answer_text = (
+                    f"Connected to database '{db_name}' ({db_type}). "
+                    "No tables or views are currently available."
+                )
+
+        duration = time.monotonic() - inspect_start
+        result["steps"].append({
+            "name": "schema_inspection",
+            "duration": duration,
+            "intent": intent_kind,
+        })
+        result["status"] = "success"
+        result["generated_sql"] = None
+        result["metadata_response"] = True
+        result["data"] = {
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "execution_time": duration,
+            "truncated": False,
+        }
+        result["summary_stats"] = self.compute_summary_stats(result["data"])
+        result["answer"] = answer_text
+        return result
+
     def process_query(
         self,
         user_question: str,
@@ -248,6 +820,15 @@ class RAGOrchestrator:
         }
 
         try:
+            # 0. Handle safe schema/metadata discovery questions directly
+            metadata_result = self._try_answer_metadata_question(
+                user_question,
+                result,
+                bypass_cache=bypass_cache,
+            )
+            if metadata_result is not None:
+                return metadata_result
+
             # 1. Retrieve Context (or bypass RAG via cached small schema)
             context_str = self._retrieve_context(user_question, result)
             if result.get("status") == "error":

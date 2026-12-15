@@ -220,7 +220,8 @@ def main() -> None:
                     )
                     if len(history) > MAX_HISTORY_MESSAGES:
                         history = history[-MAX_HISTORY_MESSAGES:]
-                    print(f"\nGenerated SQL: {result.get('generated_sql')}")
+                    if sql:
+                        print(f"\nGenerated SQL: {sql}")
                 elif result.get("status") == "no_sql_generated":
                     print("Could not generate a SQL query for this question.")
                     history.append({"role": "user", "content": query_text})

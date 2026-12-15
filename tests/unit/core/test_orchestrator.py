@@ -1276,3 +1276,276 @@ def test_orchestrator_logs_never_leak_db_errors_sql_or_phi(
     ):
         assert forbidden not in combined_logs
 
+
+# =============================================================================
+# Schema / Metadata Discovery TDD Tests
+# =============================================================================
+
+
+def _build_metadata_orchestrator(
+    orchestrator_mocks,
+    db_name: str = "demo.db",
+    db_type: str = "sqlite",
+    validator_schema=None,
+):
+    """Helper to construct an orchestrator with realistic schema metadata."""
+    full_schema = [
+        SchemaElement(name="Patients", type="table"),
+        SchemaElement(
+            name="Patients.PatientID",
+            type="column",
+            metadata={"table": "Patients", "dtype": "INTEGER"},
+        ),
+        SchemaElement(
+            name="Patients.FirstName",
+            type="column",
+            metadata={"table": "Patients", "dtype": "TEXT"},
+        ),
+        SchemaElement(name="Visits", type="table"),
+        SchemaElement(
+            name="Visits.VisitID",
+            type="column",
+            metadata={"table": "Visits", "dtype": "INTEGER"},
+        ),
+        SchemaElement(
+            name="Visits.Diagnosis",
+            type="column",
+            metadata={"table": "Visits", "dtype": "TEXT"},
+        ),
+        SchemaElement(name="ActiveVisitsView", type="view"),
+        SchemaElement(
+            name="ActiveVisitsView.VisitID",
+            type="column",
+            metadata={"table": "ActiveVisitsView", "dtype": "INTEGER"},
+        ),
+    ]
+    schema_loader = MagicMock(spec=SchemaLoader)
+    schema_loader.load_schema.return_value = full_schema
+
+    orchestrator_mocks["prompt_builder"] = PromptBuilder(
+        dialect="SQLite" if db_type == "sqlite" else "T-SQL"
+    )
+    orchestrator_mocks["query_executor"].pool.config = DatabaseConfig(
+        database=db_name,
+        type=db_type,
+        host="internal.db.local" if db_type != "sqlite" else "",
+        username="readonly_svc" if db_type != "sqlite" else "",
+        password="SuperSecretPassword" if db_type != "sqlite" else "",
+    )
+    val_elements = full_schema if validator_schema is None else validator_schema
+    validator = SQLValidator(
+        val_elements,
+        dialect="sqlite" if db_type == "sqlite" else "tsql",
+    )
+    orch = RAGOrchestrator(
+        **orchestrator_mocks,
+        validator=validator,
+        schema_loader=schema_loader,
+    )
+    return orch, schema_loader
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "what database tables are available?",
+        "What tables are available?",
+        "list tables",
+        "show all tables",
+        "which tables can I query?",
+        "what tables and views exist?",
+        "how many tables are in the database?",
+        "what databases and tables are available?",
+        "please tell me what database tables are available?",
+    ],
+)
+def test_schema_discovery_tables_answers_without_llm_or_sql(
+    orchestrator_mocks, question
+):
+    """Table discovery questions return available tables/views directly without LLM."""
+    orch, _ = _build_metadata_orchestrator(orchestrator_mocks)
+
+    result = orch.process_query(question)
+
+    assert result["status"] == "success"
+    assert result["generated_sql"] is None
+    assert result["metadata_response"] is True
+    assert result["data"]["row_count"] == 3
+    names = [row["name"] for row in result["data"]["rows"]]
+    assert names == ["Patients", "Visits", "ActiveVisitsView"]
+    assert "demo.db" in result["answer"]
+    assert "Patients" in result["answer"]
+    assert "Visits" in result["answer"]
+    assert "ActiveVisitsView" in result["answer"]
+    assert any(s["name"] == "schema_inspection" for s in result["steps"])
+    orchestrator_mocks["llm_client"].generate.assert_not_called()
+    orchestrator_mocks["llm_client"].chat.assert_not_called()
+    orchestrator_mocks["query_executor"].execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "what databases are available?",
+        "which database am I connected to?",
+        "show databases",
+        "what is the current database?",
+    ],
+)
+def test_schema_discovery_databases_sanitizes_path_and_credentials(
+    orchestrator_mocks, question
+):
+    """Database discovery returns safe database basename without leaking host/path/secrets."""
+    orch, _ = _build_metadata_orchestrator(
+        orchestrator_mocks,
+        db_name=r"C:\Users\private_user\secret_dir\demo.db",
+        db_type="sqlite",
+    )
+
+    result = orch.process_query(question)
+
+    assert result["status"] == "success"
+    assert result["generated_sql"] is None
+    assert result["metadata_response"] is True
+    assert result["data"]["row_count"] == 1
+    row = result["data"]["rows"][0]
+    assert row["database"] == "demo.db"
+    assert row["type"] == "SQLite"
+    assert row["table_count"] == 2
+    assert row["view_count"] == 1
+    assert "demo.db" in result["answer"]
+    assert "private_user" not in result["answer"]
+    assert "secret_dir" not in result["answer"]
+    assert "private_user" not in str(result["data"])
+    orchestrator_mocks["llm_client"].generate.assert_not_called()
+
+
+def test_schema_discovery_full_schema_overview(orchestrator_mocks):
+    """Schema overview questions return table and column metadata."""
+    orch, _ = _build_metadata_orchestrator(orchestrator_mocks)
+
+    result = orch.process_query("show database schema")
+
+    assert result["status"] == "success"
+    assert result["generated_sql"] is None
+    assert result["metadata_response"] is True
+    assert result["data"]["columns"] == [
+        "database",
+        "table",
+        "object_type",
+        "column",
+        "data_type",
+    ]
+    assert result["data"]["row_count"] == 5
+    assert "Patients" in result["answer"]
+    assert "Visits" in result["answer"]
+    orchestrator_mocks["llm_client"].generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "what columns are in Visits?",
+        "show columns for the Visits table",
+        "what fields does Visits have?",
+        "describe table Visits",
+        "describe visits",
+    ],
+)
+def test_schema_discovery_table_columns(orchestrator_mocks, question):
+    """Single-table column discovery returns exact columns and types."""
+    orch, _ = _build_metadata_orchestrator(orchestrator_mocks)
+
+    result = orch.process_query(question)
+
+    assert result["status"] == "success"
+    assert result["generated_sql"] is None
+    assert result["metadata_response"] is True
+    assert result["data"]["columns"] == ["table", "column", "data_type"]
+    col_names = [r["column"] for r in result["data"]["rows"]]
+    assert col_names == ["VisitID", "Diagnosis"]
+    assert "Visits" in result["answer"]
+    assert "VisitID" in result["answer"]
+    assert "Diagnosis" in result["answer"]
+    orchestrator_mocks["llm_client"].generate.assert_not_called()
+
+
+def test_schema_discovery_enforces_validator_allowlist(orchestrator_mocks):
+    """Metadata discovery must NEVER expose tables excluded from validator allowlist."""
+    restricted_schema = [
+        SchemaElement(name="Patients", type="table"),
+        SchemaElement(
+            name="Patients.PatientID",
+            type="column",
+            metadata={"table": "Patients", "dtype": "INTEGER"},
+        ),
+    ]
+    orch, _ = _build_metadata_orchestrator(
+        orchestrator_mocks,
+        validator_schema=restricted_schema,
+    )
+
+    tables_res = orch.process_query("what database tables are available?")
+    assert tables_res["status"] == "success"
+    assert [r["name"] for r in tables_res["data"]["rows"]] == ["Patients"]
+    assert "Visits" not in tables_res["answer"]
+    assert "ActiveVisitsView" not in tables_res["answer"]
+    assert "FirstName" not in str(tables_res["data"])
+
+    # Asking directly about a disallowed table does not confirm existence or expose columns
+    col_res = orch.process_query("what columns are in Visits?")
+    assert col_res["status"] == "success"
+    assert "not available" in col_res["answer"].lower()
+    assert "Diagnosis" not in col_res["answer"]
+    assert "Patients" in col_res["answer"]
+    orchestrator_mocks["llm_client"].generate.assert_not_called()
+
+
+def test_schema_discovery_bypass_cache_forces_schema_refresh(orchestrator_mocks):
+    """bypass_cache=True triggers schema_loader.load_schema(force_refresh=True)."""
+    orch, schema_loader = _build_metadata_orchestrator(orchestrator_mocks)
+
+    result = orch.process_query(
+        "what database tables are available?", bypass_cache=True
+    )
+
+    assert result["status"] == "success"
+    schema_loader.load_schema.assert_called_once_with(force_refresh=True)
+
+
+@pytest.mark.parametrize(
+    "data_question",
+    [
+        "count inpatient visits by payer grou and year",
+        "how many rows are in Visits?",
+        "show all patients from Patients",
+        "what diagnoses are available in Visits?",
+        "describe inpatient visits",
+        "what tables are available? DROP TABLE Patients",
+        "list all visits where Diagnosis = 'Flu'",
+    ],
+)
+def test_schema_discovery_does_not_intercept_data_or_injection_queries(
+    orchestrator_mocks, data_question
+):
+    """Normal data queries and injection payloads must still go through SQL pipeline."""
+    orch, _ = _build_metadata_orchestrator(orchestrator_mocks)
+    orchestrator_mocks["llm_client"].generate.return_value = LLMResponse(
+        content="SELECT VisitID FROM Visits LIMIT 5", model="sqlcoder:7b"
+    )
+    orchestrator_mocks["sql_parser"].parse.return_value = (
+        "SELECT VisitID FROM Visits LIMIT 5"
+    )
+    orchestrator_mocks["query_executor"].execute.return_value = QueryResult(
+        columns=["VisitID"],
+        rows=[{"VisitID": 1}],
+        row_count=1,
+        execution_time=0.01,
+    )
+
+    result = orch.process_query(data_question, synthesize=False)
+
+    assert result.get("metadata_response") is not True
+    assert orchestrator_mocks["llm_client"].generate.call_count == 1
+
+
