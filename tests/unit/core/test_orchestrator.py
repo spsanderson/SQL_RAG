@@ -488,6 +488,182 @@ def test_security_error_retry_injects_available_tables_for_invalid_table(
     assert "Patients" in retry_prompt
 
 
+def test_retry_prompt_reanchors_sql_query_heading_for_completion_models(
+    orchestrator_mocks,
+):
+    """Retry and DB-repair prompts end with '### SQL Query\\n' for completion models."""
+    schema_elements = _sample_schema_elements()
+    orchestrator_mocks["prompt_builder"] = PromptBuilder(
+        dialect="SQLite", max_context_chars=6000
+    )
+    orchestrator_mocks["query_executor"].pool.config = DatabaseConfig(
+        database="demo.db", type="sqlite"
+    )
+    orchestrator_mocks["query_executor"].pool.get_adapter().get_schema.return_value = (
+        schema_elements
+    )
+    schema_loader = SchemaLoader(orchestrator_mocks["query_executor"].pool)
+    orchestrator_mocks["llm_client"].generate.side_effect = [
+        LLMResponse(content="SELECT BadCol FROM Patients LIMIT 5", model="sqlcoder:7b"),
+        LLMResponse(content="SELECT FirstName FROM Patients LIMIT 5", model="sqlcoder:7b"),
+        LLMResponse(content="SELECT FirstName FROM Patients LIMIT 10", model="sqlcoder:7b"),
+    ]
+    orchestrator_mocks["sql_parser"].parse.side_effect = [
+        "SELECT BadCol FROM Patients LIMIT 5",
+        "SELECT FirstName FROM Patients LIMIT 5",
+        "SELECT FirstName FROM Patients LIMIT 10",
+    ]
+    orchestrator_mocks["query_executor"].execute.side_effect = [
+        DatabaseError("syntax error"),
+        QueryResult(
+            columns=["FirstName"],
+            rows=[{"FirstName": "Alice"}],
+            row_count=1,
+            execution_time=0.01,
+        ),
+    ]
+
+    orch = RAGOrchestrator(**orchestrator_mocks, schema_loader=schema_loader)
+    result = orch.process_query("Show patient first names")
+
+    assert result["status"] == "success"
+    assert orchestrator_mocks["llm_client"].generate.call_count == 3
+
+    validation_retry_prompt = (
+        orchestrator_mocks["llm_client"].generate.call_args_list[1].args[0]
+    )
+    assert validation_retry_prompt.endswith("### SQL Query\n")
+    assert validation_retry_prompt.count("### SQL Query") == 1
+    assert "Previous attempt failed with error:" in validation_retry_prompt
+
+    exec_repair_prompt = (
+        orchestrator_mocks["llm_client"].generate.call_args_list[2].args[0]
+    )
+    assert exec_repair_prompt.endswith("### SQL Query\n")
+    assert exec_repair_prompt.count("### SQL Query") == 1
+    assert "Previous SQL execution failed." in exec_repair_prompt
+
+
+def test_retry_preserves_prior_schema_hint_when_retry_returns_empty_sql(
+    orchestrator_mocks,
+):
+    """Empty retry output does not erase prior rejected SQL and schema hints."""
+    schema_elements = _sample_schema_elements()
+    orchestrator_mocks["prompt_builder"] = PromptBuilder(
+        dialect="SQLite", max_context_chars=6000
+    )
+    orchestrator_mocks["query_executor"].pool.config = DatabaseConfig(
+        database="demo.db", type="sqlite"
+    )
+    orchestrator_mocks["query_executor"].pool.get_adapter().get_schema.return_value = (
+        schema_elements
+    )
+    schema_loader = SchemaLoader(orchestrator_mocks["query_executor"].pool)
+    orchestrator_mocks["llm_client"].generate.side_effect = [
+        LLMResponse(content="SELECT BadCol FROM Patients LIMIT 5", model="sqlcoder:7b"),
+        LLMResponse(content="", model="sqlcoder:7b"),
+        LLMResponse(content="SELECT FirstName FROM Patients LIMIT 5", model="sqlcoder:7b"),
+    ]
+    orchestrator_mocks["sql_parser"].parse.side_effect = [
+        "SELECT BadCol FROM Patients LIMIT 5",
+        "",
+        "SELECT FirstName FROM Patients LIMIT 5",
+    ]
+    orchestrator_mocks["query_executor"].execute.return_value = QueryResult(
+        columns=["FirstName"], rows=[{"FirstName": "Alice"}], row_count=1, execution_time=0.01
+    )
+
+    orch = RAGOrchestrator(**orchestrator_mocks, schema_loader=schema_loader)
+    result = orch.process_query("Show patient first names")
+
+    assert result["status"] == "success"
+    attempt3_prompt = orchestrator_mocks["llm_client"].generate.call_args_list[2].args[0]
+    assert "Available columns for Patients" in attempt3_prompt
+    assert "SELECT BadCol FROM Patients LIMIT 5" in attempt3_prompt
+    assert attempt3_prompt.endswith("### SQL Query\n")
+
+
+def test_security_error_retry_suggests_owning_table_when_column_exists_elsewhere(
+    orchestrator_mocks,
+):
+    """Invalid-column SecurityError points to another table that owns the column."""
+    schema_elements = [
+        SchemaElement(name="Visits", type="table"),
+        SchemaElement(
+            name="Visits.VisitID",
+            type="column",
+            metadata={"table": "Visits", "dtype": "INTEGER"},
+        ),
+        SchemaElement(
+            name="Visits.VisitDate",
+            type="column",
+            metadata={"table": "Visits", "dtype": "REAL"},
+        ),
+        SchemaElement(name="healthyR_data", type="table"),
+        SchemaElement(
+            name="healthyR_data.payer_grouping",
+            type="column",
+            metadata={"table": "healthyR_data", "dtype": "TEXT"},
+        ),
+        SchemaElement(
+            name="healthyR_data.ip_op_flag",
+            type="column",
+            metadata={"table": "healthyR_data", "dtype": "TEXT"},
+        ),
+        SchemaElement(
+            name="healthyR_data.visit_start_date_time",
+            type="column",
+            metadata={"table": "healthyR_data", "dtype": "REAL"},
+        ),
+    ]
+    orchestrator_mocks["prompt_builder"] = PromptBuilder(
+        dialect="SQLite", max_context_chars=6000
+    )
+    orchestrator_mocks["query_executor"].pool.config = DatabaseConfig(
+        database="demo.db", type="sqlite"
+    )
+    orchestrator_mocks["query_executor"].pool.get_adapter().get_schema.return_value = (
+        schema_elements
+    )
+    schema_loader = SchemaLoader(orchestrator_mocks["query_executor"].pool)
+    orchestrator_mocks["llm_client"].generate.side_effect = [
+        LLMResponse(
+            content="SELECT COUNT(*) FROM Visits WHERE payer_grouping = 'Medicare' LIMIT 10",
+            model="sqlcoder:7b",
+        ),
+        LLMResponse(
+            content=(
+                "SELECT payer_grouping, COUNT(*) AS cnt FROM healthyR_data "
+                "WHERE ip_op_flag = 'I' GROUP BY payer_grouping LIMIT 100"
+            ),
+            model="sqlcoder:7b",
+        ),
+    ]
+    orchestrator_mocks["sql_parser"].parse.side_effect = [
+        "SELECT COUNT(*) FROM Visits WHERE payer_grouping = 'Medicare' LIMIT 10",
+        (
+            "SELECT payer_grouping, COUNT(*) AS cnt FROM healthyR_data "
+            "WHERE ip_op_flag = 'I' GROUP BY payer_grouping LIMIT 100"
+        ),
+    ]
+    orchestrator_mocks["query_executor"].execute.return_value = QueryResult(
+        columns=["payer_grouping", "cnt"],
+        rows=[{"payer_grouping": "Medicare", "cnt": 42}],
+        row_count=1,
+        execution_time=0.01,
+    )
+
+    orch = RAGOrchestrator(**orchestrator_mocks, schema_loader=schema_loader)
+    result = orch.process_query("count inpatient visits by payer group")
+
+    assert result["status"] == "success"
+    retry_prompt = orchestrator_mocks["llm_client"].generate.call_args_list[1].args[0]
+    assert "healthyR_data" in retry_prompt
+    assert "Available columns for healthyR_data:" in retry_prompt
+    assert "ip_op_flag" in retry_prompt
+    assert "payer_grouping" in retry_prompt
+
+
 # =============================================================================
 # M3 TDD Tests: R2 Execution-Error Retry Loop
 # =============================================================================

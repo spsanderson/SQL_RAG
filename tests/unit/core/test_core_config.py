@@ -351,11 +351,11 @@ def test_load_config_llm_chat_fields_and_env_overrides():
     ):
         config = load_config()
         assert config.llm.model_name == "sqlcoder:7b"
-        assert config.llm.chat_model == "qwen2.5-coder"
+        assert config.llm.chat_model == "qwen2.5-coder:1.5b"
         assert config.llm.use_chat is False
         names = [m["name"] for m in config.llm.available_models]
         assert "sqlcoder:7b" in names
-        assert "qwen2.5-coder" in names
+        assert "qwen2.5-coder:1.5b" in names
 
     env_vars = {
         "DB_TYPE": "sqlite",

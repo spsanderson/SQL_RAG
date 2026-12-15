@@ -536,6 +536,39 @@ class RAGOrchestrator:
 
         return matched
 
+    @staticmethod
+    def _inject_retry_feedback(base_prompt: str, feedback: str) -> str:
+        """
+        Insert retry or repair feedback immediately before '### SQL Query'.
+
+        Keeps prompts ending with '### SQL Query\\n' so completion models such
+        as sqlcoder:7b generate SQL directly instead of emitting empty EOS output.
+        """
+        marker = "### SQL Query"
+        cleaned_feedback = feedback.strip()
+        if not cleaned_feedback:
+            return base_prompt
+
+        idx = base_prompt.rfind(marker)
+        if idx != -1 and not base_prompt[idx + len(marker) :].strip():
+            prefix = base_prompt[:idx].rstrip()
+            return f"{prefix}\n\n{cleaned_feedback}\n\n{marker}\n"
+
+        return f"{base_prompt.rstrip()}\n\n{cleaned_feedback}\n\n{marker}\n"
+
+    @staticmethod
+    def _extract_invalid_column_name(error_msg: str) -> Optional[str]:
+        """Extract the bare column name from an invalid-column SecurityError."""
+        match = re.search(
+            r"invalid column:\s*(?:[^\s.,;]+\.)?([^\s.,;()]+)",
+            error_msg or "",
+            re.IGNORECASE,
+        )
+        if not match:
+            return None
+        col_name = match.group(1).strip().strip('"`[]\'')
+        return col_name or None
+
     def _build_schema_retry_hint(
         self, candidate_sql: Optional[str], error_msg: str
     ) -> str:
@@ -557,7 +590,28 @@ class RAGOrchestrator:
             available = ", ".join(table_columns.keys())
             hint_lines.append(f"Available tables: {available}")
 
-        for table_name in matched_tables:
+        tables_to_describe: List[str] = list(matched_tables)
+        if "column" in msg:
+            invalid_col = self._extract_invalid_column_name(error_msg)
+            if invalid_col:
+                target_upper = invalid_col.upper()
+                owning_tables: List[str] = []
+                for tbl_name, cols in table_columns.items():
+                    for col_label in cols:
+                        bare_col = col_label.split(" (", 1)[0].strip().upper()
+                        if bare_col == target_upper:
+                            owning_tables.append(tbl_name)
+                            break
+                if owning_tables:
+                    hint_lines.append(
+                        f"Column '{invalid_col}' exists in table(s): "
+                        f"{', '.join(owning_tables)}"
+                    )
+                    for owner in owning_tables:
+                        if owner not in tables_to_describe:
+                            tables_to_describe.append(owner)
+
+        for table_name in tables_to_describe:
             cols = table_columns.get(table_name, [])
             if cols:
                 hint_lines.append(
@@ -596,14 +650,20 @@ class RAGOrchestrator:
             current_prompt = prompt
             if last_error:
                 feedback_lines = [
-                    f"\n\nPrevious attempt failed with error: {last_error}"
+                    "### Correction Feedback",
+                    f"Previous attempt failed with error: {last_error}",
                 ]
                 if last_sql:
                     feedback_lines.append(f"Rejected SQL:\n{last_sql}")
                 if last_schema_hint:
                     feedback_lines.append(last_schema_hint)
-                feedback_lines.append("Please correct the query.")
-                current_prompt += "\n".join(feedback_lines)
+                feedback_lines.append(
+                    "Please correct the query and return ONLY a single valid "
+                    "read-only SELECT statement."
+                )
+                current_prompt = self._inject_retry_feedback(
+                    prompt, "\n".join(feedback_lines)
+                )
 
             generation_start = time.monotonic()
             try:
@@ -670,13 +730,24 @@ class RAGOrchestrator:
                     current_try,
                     type(e).__name__,
                 )
-                last_error = str(e)
-                last_sql = candidate_sql
-                last_schema_hint = (
-                    self._build_schema_retry_hint(candidate_sql, str(e))
-                    if isinstance(e, SecurityError)
-                    else ""
-                )
+                err_str = str(e)
+                if candidate_sql and candidate_sql.strip():
+                    last_error = err_str
+                    last_sql = candidate_sql
+                    last_schema_hint = (
+                        self._build_schema_retry_hint(candidate_sql, err_str)
+                        if isinstance(e, SecurityError)
+                        else ""
+                    )
+                else:
+                    if last_error:
+                        if "previous reply was empty" not in last_error.lower():
+                            last_error = (
+                                f"{last_error} (Note: previous reply was empty; "
+                                "return a valid SQL query.)"
+                            )
+                    else:
+                        last_error = err_str
                 if current_try == max_retries:
                     result["status"] = "error"
                     prefix = (
@@ -790,34 +861,37 @@ class RAGOrchestrator:
         """Build an internal LLM repair prompt for DatabaseError self-correction."""
         dialect_rules = self._get_dialect_rules()
         if isinstance(base_prompt, str) and base_prompt.strip():
-            sections = [base_prompt]
+            root_prompt = base_prompt
         else:
-            sections = [
+            root_prompt = (
                 f"You are an expert SQL developer. Repair the {dialect.upper()} query "
                 "so it executes cleanly as a single read-only SELECT statement."
-            ]
+            )
 
-        sections.append(f"\n\nPrevious SQL execution failed.\nFailed SQL:\n{failed_sql}")
+        feedback_sections = [
+            "### Execution Repair Feedback",
+            f"Previous SQL execution failed.\nFailed SQL:\n{failed_sql}",
+        ]
         if internal_hint:
-            sections.append(f"Database diagnostic (redacted): {internal_hint}")
+            feedback_sections.append(f"Database diagnostic (redacted): {internal_hint}")
         if validation_error:
-            sections.append(f"Validation/parsing feedback: {validation_error}")
+            feedback_sections.append(f"Validation/parsing feedback: {validation_error}")
         if rejected_sql:
-            sections.append(f"Rejected repair SQL:\n{rejected_sql}")
+            feedback_sections.append(f"Rejected repair SQL:\n{rejected_sql}")
         if schema_hint:
-            sections.append(schema_hint)
+            feedback_sections.append(schema_hint)
         if dialect_rules:
-            sections.append(f"Dialect rules: {dialect_rules}")
+            feedback_sections.append(f"Dialect rules: {dialect_rules}")
 
         targeted = self._build_dialect_error_hints(raw_diag, dialect)
         if targeted:
-            sections.append(targeted)
+            feedback_sections.append(targeted)
 
-        sections.append(
+        feedback_sections.append(
             "Return ONLY the corrected single read-only SELECT SQL query "
             "(or NO_SQL if impossible)."
         )
-        return "\n".join(sections)
+        return self._inject_retry_feedback(root_prompt, "\n".join(feedback_sections))
 
     def _execute_sql(
         self,
