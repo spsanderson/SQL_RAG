@@ -4,19 +4,16 @@ Configuration Management Module.
 Handles loading and validation of application configuration from YAML files
 and environment variables.
 """
+
 import os
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any, Dict, Match, Optional, Type
 
 import yaml  # type: ignore[import-untyped]
-from pydantic import (
-    BaseModel,
-    Field,
-    SecretStr,
-    ValidationError as PydanticValidationError,
-    model_validator,
-)
+from pydantic import BaseModel, Field, SecretStr
+from pydantic import ValidationError as PydanticValidationError
+from pydantic import model_validator
 
 from ..database.models import DatabaseConfig
 from ..llm.models import LLMConfig
@@ -36,9 +33,7 @@ def _parse_bool(value: Any, name: str) -> bool:
             return True
         if normalized in ("false", "0", "no", "off"):
             return False
-    raise ConfigurationError(
-        f"Invalid boolean value for {name}: {value!r}"
-    )
+    raise ConfigurationError(f"Invalid boolean value for {name}: {value!r}")
 
 
 def _normalize_optional_str(value: Any) -> Optional[str]:
@@ -131,6 +126,25 @@ class SecurityConfig(BaseModel):
         return flat
 
 
+class CacheConfig(BaseModel):
+    """Configuration for scoped TTL query result caching."""
+
+    enabled: bool = Field(
+        default=False,
+        description="Enable scoped TTL query result caching",
+    )
+    ttl_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description="Cache entry time-to-live in seconds",
+    )
+    max_entries: int = Field(
+        default=128,
+        gt=0,
+        description="Maximum number of cached query results",
+    )
+
+
 class AppConfig(BaseModel):
     """Application-wide configuration container."""
 
@@ -139,6 +153,7 @@ class AppConfig(BaseModel):
     rag: RAGConfig
     logging: Dict[str, Any] = Field(default_factory=dict)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
 
 
 def _substitute_env_vars(value: Any) -> Any:
@@ -278,6 +293,23 @@ def _load_database_config(
                         query_conf["max_rows"],
                     )
 
+            schema_conf = sql_conf.get("schema")
+            if isinstance(schema_conf, dict):
+                if "cache_enabled" in schema_conf:
+                    _set_if_supported(
+                        db_dict,
+                        DatabaseConfig,
+                        "schema_cache_enabled",
+                        schema_conf["cache_enabled"],
+                    )
+                if "cache_ttl" in schema_conf:
+                    _set_if_supported(
+                        db_dict,
+                        DatabaseConfig,
+                        "schema_cache_ttl",
+                        schema_conf["cache_ttl"],
+                    )
+
     # Explicit environment overrides take precedence over YAML defaults
     if not is_sqlite:
         if os.getenv("DB_HOST"):
@@ -371,6 +403,11 @@ def _load_llm_config(config_dir: str, base_config: LLMConfig) -> LLMConfig:
             for src, dest in model_mapping.items():
                 if src in model_conf:
                     llm_dict[dest] = model_conf[src]
+            for opt_field in ("chat_model", "use_chat", "available_models"):
+                if opt_field in model_conf:
+                    _set_if_supported(
+                        llm_dict, LLMConfig, opt_field, model_conf[opt_field]
+                    )
 
         retry_conf = ollama_conf.get("retry")
         if isinstance(retry_conf, dict) and "max_attempts" in retry_conf:
@@ -381,6 +418,20 @@ def _load_llm_config(config_dir: str, base_config: LLMConfig) -> LLMConfig:
         llm_dict["base_url"] = os.environ["OLLAMA_BASE_URL"]
     if os.getenv("OLLAMA_MODEL"):
         llm_dict["model_name"] = os.environ["OLLAMA_MODEL"]
+    if os.getenv("OLLAMA_CHAT_MODEL"):
+        _set_if_supported(
+            llm_dict, LLMConfig, "chat_model", os.environ["OLLAMA_CHAT_MODEL"]
+        )
+    if (
+        os.getenv("OLLAMA_USE_CHAT") is not None
+        and os.environ["OLLAMA_USE_CHAT"].strip() != ""
+    ):
+        _set_if_supported(
+            llm_dict,
+            LLMConfig,
+            "use_chat",
+            _parse_bool(os.environ["OLLAMA_USE_CHAT"], "OLLAMA_USE_CHAT"),
+        )
     if os.getenv("OLLAMA_TIMEOUT"):
         try:
             llm_dict["timeout"] = int(os.environ["OLLAMA_TIMEOUT"])
@@ -453,6 +504,48 @@ def _load_rag_config(config_dir: str, base_config: RAGConfig) -> RAGConfig:
     return RAGConfig(**rag_dict)
 
 
+def _load_cache_config(config_dir: str, base_config: CacheConfig) -> CacheConfig:
+    """Load query result cache configuration from database.yaml and env vars."""
+    db_yaml = _load_yaml_file(config_dir, "database.yaml")
+    cache_dict = base_config.model_dump()
+
+    db_data = db_yaml.get("database")
+    if isinstance(db_data, dict):
+        sql_conf = db_data.get("sql_server")
+        if isinstance(sql_conf, dict):
+            query_conf = sql_conf.get("query")
+            if isinstance(query_conf, dict):
+                cache_conf = query_conf.get("cache")
+                if isinstance(cache_conf, dict):
+                    for key in ("enabled", "ttl_seconds", "max_entries"):
+                        if key in cache_conf:
+                            cache_dict[key] = cache_conf[key]
+
+    env_enabled = os.getenv("QUERY_CACHE_ENABLED")
+    if env_enabled is not None and env_enabled.strip() != "":
+        cache_dict["enabled"] = _parse_bool(env_enabled, "QUERY_CACHE_ENABLED")
+
+    env_ttl = os.getenv("QUERY_CACHE_TTL")
+    if env_ttl is not None and env_ttl.strip() != "":
+        try:
+            cache_dict["ttl_seconds"] = float(env_ttl)
+        except ValueError as e:
+            raise ConfigurationError(
+                f"Invalid QUERY_CACHE_TTL value '{env_ttl}'"
+            ) from e
+
+    env_max_entries = os.getenv("QUERY_CACHE_MAX_ENTRIES")
+    if env_max_entries is not None and env_max_entries.strip() != "":
+        try:
+            cache_dict["max_entries"] = int(env_max_entries)
+        except ValueError as e:
+            raise ConfigurationError(
+                f"Invalid QUERY_CACHE_MAX_ENTRIES value '{env_max_entries}'"
+            ) from e
+
+    return CacheConfig(**cache_dict)
+
+
 def _load_security_config(config_dir: str) -> SecurityConfig:
     """Load security configuration from YAML file and environment variables."""
     security_yaml = _load_yaml_file(config_dir, "security.yaml")
@@ -510,6 +603,7 @@ def _apply_config_file_overrides(
         "database": DatabaseConfig,
         "llm": LLMConfig,
         "rag": RAGConfig,
+        "cache": CacheConfig,
     }
     for key, model_class in config_mapping.items():
         if key in file_data:
@@ -598,6 +692,7 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         rag_config = _load_rag_config(config_dir, rag_config)
         logging_yaml = _load_yaml_file(config_dir, "logging.yaml")
         security_config = _load_security_config(config_dir)
+        cache_config = _load_cache_config(config_dir, CacheConfig())
 
         config_data: Dict[str, Any] = {
             "database": db_config,
@@ -605,6 +700,7 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
             "rag": rag_config,
             "logging": logging_yaml.get("logging", {}),
             "security": security_config,
+            "cache": cache_config,
         }
 
         # Override with specific config file if provided (fail if missing)

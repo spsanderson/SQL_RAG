@@ -1,6 +1,7 @@
 """
 Database Models.
 """
+
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -11,14 +12,10 @@ class DatabaseConfig(BaseModel):
     """Configuration for database connection."""
 
     host: str = Field(default="", description="Database host address")
-    port: int = Field(
-        default=1433, ge=1, le=65535, description="Database port"
-    )
+    port: int = Field(default=1433, ge=1, le=65535, description="Database port")
     database: str = Field(..., min_length=1, description="Database name")
     username: str = Field(default="", description="Database username")
-    password: SecretStr = Field(
-        default=SecretStr(""), description="Database password"
-    )
+    password: SecretStr = Field(default=SecretStr(""), description="Database password")
     driver: str = Field(
         default="ODBC Driver 17 for SQL Server",
         description="ODBC driver name",
@@ -33,9 +30,7 @@ class DatabaseConfig(BaseModel):
     max_overflow: int = Field(
         default=10, ge=0, description="Maximum overflow connections"
     )
-    pool_timeout: int = Field(
-        default=30, gt=0, description="Pool timeout in seconds"
-    )
+    pool_timeout: int = Field(default=30, gt=0, description="Pool timeout in seconds")
     pool_recycle: int = Field(
         default=3600, gt=0, description="Pool recycle time in seconds"
     )
@@ -56,6 +51,17 @@ class DatabaseConfig(BaseModel):
     )
     read_only: bool = Field(
         default=True, description="Enforce read-only database connections"
+    )
+
+    # Schema cache settings
+    schema_cache_enabled: bool = Field(
+        default=True,
+        description="Enable in-memory TTL caching of database schema",
+    )
+    schema_cache_ttl: float = Field(
+        default=3600.0,
+        ge=0,
+        description="Schema cache TTL in seconds (0 disables caching)",
     )
 
     @model_validator(mode="before")
@@ -79,13 +85,9 @@ class DatabaseConfig(BaseModel):
         db_type = self.type.strip().lower()
         if db_type != "sqlite":
             if not self.host.strip():
-                raise ValueError(
-                    "'host' cannot be empty for non-SQLite databases"
-                )
+                raise ValueError("'host' cannot be empty for non-SQLite databases")
             if not self.username.strip():
-                raise ValueError(
-                    "'username' cannot be empty for non-SQLite databases"
-                )
+                raise ValueError("'username' cannot be empty for non-SQLite databases")
         return self
 
 

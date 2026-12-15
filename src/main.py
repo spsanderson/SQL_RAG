@@ -16,8 +16,11 @@ from src.core.config import load_config
 from src.core.exceptions import ConfigurationError, SQLRAGException
 from src.core.logger import configure_logging, get_logger, setup_logging
 from src.core.orchestrator import RAGOrchestrator
+from src.core.query_cache import QueryResultCache
+from src.core.sanitization import sanitize_error_message
 from src.database.connection_pool import ConnectionPool
 from src.database.query_executor import QueryExecutor
+from src.database.schema_loader import SchemaLoader
 from src.llm.ollama_client import OllamaClient
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.sql_parser import SQLParser
@@ -28,6 +31,31 @@ from src.rag.vector_store import VectorStore
 logger = get_logger(__name__)
 
 MAX_HISTORY_MESSAGES = 20
+
+
+def _format_cli_fallback_answer(
+    data: Dict[str, Any], summary_stats: Optional[Dict[str, Any]] = None
+) -> str:
+    """Format a deterministic plain-English fallback summary for CLI output."""
+    stats = (
+        summary_stats
+        if isinstance(summary_stats, dict)
+        else RAGOrchestrator.compute_summary_stats(data)
+    )
+    row_count = stats.get("row_count", data.get("row_count", 0))
+    col_count = stats.get("column_count", len(data.get("columns") or []))
+    columns = list(data.get("columns") or [])
+
+    if row_count == 0:
+        return "The query completed successfully and returned 0 rows."
+    if "scalar_value" in stats:
+        col_name = columns[0] if columns else "value"
+        return f"The query returned 1 row with {col_name} = {stats['scalar_value']}."
+
+    msg = f"The query returned {row_count} row(s) across {col_count} column(s)."
+    if stats.get("truncated"):
+        msg += " Results were truncated at the maximum row limit."
+    return msg
 
 
 def main() -> None:
@@ -68,6 +96,15 @@ def main() -> None:
         print("Setting up Database connection...")
         pool = ConnectionPool(db_config)
         query_executor = QueryExecutor(pool)
+        schema_cache_ttl = (
+            db_config.schema_cache_ttl if db_config.schema_cache_enabled else 0.0
+        )
+        schema_loader = SchemaLoader(pool, cache_ttl=schema_cache_ttl)
+        query_cache = QueryResultCache(
+            enabled=app_config.cache.enabled,
+            ttl_seconds=app_config.cache.ttl_seconds,
+            max_entries=app_config.cache.max_entries,
+        )
 
         logger.info("Setting up LLM client...")
         print("Setting up LLM client...")
@@ -90,23 +127,29 @@ def main() -> None:
             prompt_builder=prompt_builder,
             sql_parser=sql_parser,
             query_executor=query_executor,
+            schema_loader=schema_loader,
+            query_cache=query_cache,
         )
     except SQLRAGException as e:
-        logger.error("Service initialization failed: %s", e)
-        print(f"Service initialization failed: {e}")
+        safe_init = sanitize_error_message(e, context="init")
+        logger.error("Service initialization failed (%s): %s", type(e).__name__, safe_init)
+        print(f"Service initialization failed: {safe_init}")
         if pool is not None:
             pool.dispose()
         sys.exit(1)
     except Exception as e:
-        logger.error("Unexpected initialization error: %s", e, exc_info=True)
-        print(f"Unexpected initialization error: {e}")
+        safe_init = sanitize_error_message(e, context="init")
+        logger.error(
+            "Unexpected initialization error (%s): %s", type(e).__name__, safe_init
+        )
+        print(f"Unexpected initialization error: {safe_init}")
         if pool is not None:
             pool.dispose()
         sys.exit(1)
 
     logger.info("Initialization Complete!")
     print("\nInitialization Complete!")
-    print("Enter your question (or 'exit' to quit):")
+    print("Enter your question (prefix with '/live ' to bypass cache, or 'exit' to quit):")
 
     history: List[Dict[str, Any]] = []
 
@@ -121,45 +164,84 @@ def main() -> None:
                 if not user_input:
                     continue
 
+                bypass_cache = False
+                query_text = user_input
+                if user_input.lower() == "/live":
+                    print("Please provide a question after /live.")
+                    continue
+                if user_input.lower().startswith("/live "):
+                    bypass_cache = True
+                    query_text = user_input[5:].strip()
+                    if not query_text:
+                        print("Please provide a question after /live.")
+                        continue
+
                 print("Processing...")
-                logger.debug("Processing query: %s", user_input)
-                result = orchestrator.process_query(
-                    user_input, history=list(history)
+                logger.debug(
+                    "Processing query (length=%d, bypass_cache=%s)",
+                    len(query_text),
+                    bypass_cache,
                 )
+                if bypass_cache:
+                    result = orchestrator.process_query(
+                        query_text, history=list(history), bypass_cache=True
+                    )
+                else:
+                    result = orchestrator.process_query(
+                        query_text, history=list(history)
+                    )
 
                 print("\n--- Result ---")
                 if result.get("status") == "success":
                     data = result["data"]
-                    print(f"Row Count: {data['row_count']}")
+                    raw_answer = result.get("answer")
+                    if isinstance(raw_answer, str) and raw_answer.strip():
+                        answer_text = raw_answer.strip()
+                    else:
+                        answer_text = _format_cli_fallback_answer(
+                            data, result.get("summary_stats")
+                        )
+                    print(f"Answer: {answer_text}")
+                    cached_label = " (cached)" if result.get("cached") else ""
+                    print(f"Row Count: {data['row_count']}{cached_label}")
+                    if data.get("truncated"):
+                        print("Note: Results were truncated to the maximum row limit.")
                     print(f"Columns: {data['columns']}")
                     print("Rows:")
                     for row in data["rows"]:
                         print(row)
                     sql = result.get("generated_sql") or ""
                     assistant_content = (
-                        f"Executed query returning {data['row_count']} rows.\nSQL: {sql}"
-                        if sql
-                        else f"Executed query returning {data['row_count']} rows."
+                        f"{answer_text}\nSQL: {sql}" if sql else answer_text
                     )
-                    history.append({"role": "user", "content": user_input})
+                    history.append({"role": "user", "content": query_text})
                     history.append(
                         {"role": "assistant", "content": assistant_content}
                     )
                     if len(history) > MAX_HISTORY_MESSAGES:
                         history = history[-MAX_HISTORY_MESSAGES:]
+                    print(f"\nGenerated SQL: {result.get('generated_sql')}")
                 elif result.get("status") == "no_sql_generated":
                     print("Could not generate a SQL query for this question.")
-                    history.append({"role": "user", "content": user_input})
+                    history.append({"role": "user", "content": query_text})
                     history.append({
                         "role": "assistant",
                         "content": "Could not generate a SQL query for this question.",
                     })
                     if len(history) > MAX_HISTORY_MESSAGES:
                         history = history[-MAX_HISTORY_MESSAGES:]
+                    print(f"\nGenerated SQL: {result.get('generated_sql')}")
                 else:
-                    print(f"Error: {result.get('error')}")
+                    raw_error = result.get("error")
+                    safe_error = sanitize_error_message(raw_error)
+                    err_type = (
+                        type(raw_error).__name__
+                        if isinstance(raw_error, Exception)
+                        else "query_error"
+                    )
+                    logger.error("Query failed (%s): %s", err_type, safe_error)
+                    print(f"Error: {safe_error}")
 
-                print(f"\nGenerated SQL: {result.get('generated_sql')}")
                 print("\nSteps:")
                 for step in result.get("steps", []):
                     print(f"- {step['name']}: {step['duration']:.2f}s")
@@ -167,11 +249,17 @@ def main() -> None:
             except (KeyboardInterrupt, EOFError):
                 break
             except SQLRAGException as e:
-                logger.error("Application error: %s", e)
-                print(f"Error: {e}")
+                safe_error = sanitize_error_message(e)
+                logger.error(
+                    "Application error (%s): %s", type(e).__name__, safe_error
+                )
+                print(f"Error: {safe_error}")
             except Exception as e:
-                logger.error("An unexpected error occurred: %s", e, exc_info=True)
-                print(f"An unexpected error occurred: {e}")
+                safe_error = sanitize_error_message(e)
+                logger.error(
+                    "Unexpected query error (%s): %s", type(e).__name__, safe_error
+                )
+                print(f"Error: {safe_error}")
     finally:
         if pool is not None:
             pool.dispose()

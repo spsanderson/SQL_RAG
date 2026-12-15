@@ -4,7 +4,7 @@ LLM Models.
 Configuration and response models for the LLM client layer.
 """
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,22 @@ class LLMConfig(BaseModel):
     model_name: str = Field(
         default="sqlcoder:7b",
         description="Name of the model to use",
+    )
+    chat_model: Optional[str] = Field(
+        default="qwen2.5-coder",
+        description="Available chat-tuned local model name for /api/chat",
+    )
+    use_chat: bool = Field(
+        default=False,
+        description="Use /api/chat instead of /api/generate for SQL generation",
+    )
+    available_models: List[Dict[str, str]] = Field(
+        default_factory=lambda: [
+            {"name": "sqlcoder:7b", "mode": "generate"},
+            {"name": "codellama:7b", "mode": "generate"},
+            {"name": "qwen2.5-coder", "mode": "chat"},
+        ],
+        description="Configured local Ollama model options",
     )
     local_only: bool = Field(
         default=True,

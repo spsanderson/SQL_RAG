@@ -3,12 +3,13 @@ Ollama Client Module.
 
 Provides a client for interacting with the Ollama API for LLM operations.
 """
+import json
 import os
 import shutil
 import socket
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import requests  # type: ignore[import-untyped]
@@ -123,6 +124,8 @@ class OllamaClient:
             config.base_url, config.local_only
         )
         _validate_model_name(config.model_name, config.local_only)
+        if config.chat_model is not None:
+            _validate_model_name(config.chat_model, config.local_only)
 
         self.config = config
         self.rate_limiter = RateLimiter(
@@ -262,21 +265,10 @@ class OllamaClient:
 
         return data
 
-    def generate(self, prompt: str) -> LLMResponse:
-        """
-        Generate text from a prompt using the configured model.
-
-        Args:
-            prompt: The input prompt for text generation.
-
-        Returns:
-            LLMResponse containing the generated text and metadata.
-
-        Raises:
-            ConfigurationError: If model_name or base_url violates local_only.
-            LLMGenerationError: If generation fails or response is invalid.
-        """
-        _validate_model_name(self.config.model_name, self.config.local_only)
+    def _prepare_request(self, model: Optional[str]) -> Tuple[str, str]:
+        """Validate model, URL, and rate limit eagerly before making a request."""
+        effective_model = model if model is not None else self.config.model_name
+        _validate_model_name(effective_model, self.config.local_only)
         base_url = _validate_and_normalize_url(
             self.config.base_url, self.config.local_only
         )
@@ -284,49 +276,64 @@ class OllamaClient:
         if not self.rate_limiter.acquire(timeout=self.config.timeout):
             raise LLMGenerationError("Rate limit exceeded")
 
-        url = f"{base_url}/api/generate"
-        payload = {
-            "model": self.config.model_name,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": self.config.temperature,
-                "num_predict": self.config.max_tokens,
-                "top_p": self.config.top_p,
-            },
+        return base_url, effective_model
+
+    def _build_options(self) -> Dict[str, Any]:
+        """Build Ollama generation options dictionary."""
+        return {
+            "temperature": self.config.temperature,
+            "num_predict": self.config.max_tokens,
+            "top_p": self.config.top_p,
         }
+
+    @staticmethod
+    def _validate_messages(messages: List[Dict[str, str]]) -> None:
+        """Validate chat messages payload."""
+        if not isinstance(messages, list) or not messages:
+            raise LLMGenerationError(
+                "Invalid messages payload: expected a non-empty list of dicts."
+            )
+        for msg in messages:
+            if not isinstance(msg, dict):
+                raise LLMGenerationError(
+                    "Invalid messages payload: each message must be a dict."
+                )
+            role = msg.get("role")
+            content = msg.get("content")
+            if not isinstance(role, str) or not role.strip():
+                raise LLMGenerationError(
+                    "Invalid messages payload: 'role' must be a non-empty string."
+                )
+            if not isinstance(content, str):
+                raise LLMGenerationError(
+                    "Invalid messages payload: 'content' must be a string."
+                )
+
+    def _post_with_retries(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        stream: bool = False,
+    ) -> requests.Response:
+        """Execute POST request with transient retry logic and eager status check."""
         timeout = self._request_timeout()
 
         for attempt in range(self.config.retry_attempts):
+            response: Optional[requests.Response] = None
             try:
-                response = self.session.post(
-                    url, json=payload, timeout=timeout
-                )
-                response.raise_for_status()
-                data = self._parse_json_object(response)
-
-                content = data.get("response")
-                if not isinstance(content, str):
-                    raise LLMGenerationError(
-                        "Invalid response from Ollama: 'response' field must "
-                        "be a string."
+                if stream:
+                    response = self.session.post(
+                        url, json=payload, timeout=timeout, stream=True
                     )
-
-                model_val = data.get("model")
-                model_name = (
-                    model_val
-                    if isinstance(model_val, str) and model_val
-                    else self.config.model_name
-                )
-
-                return LLMResponse(
-                    content=content,
-                    model=model_name,
-                    prompt_eval_count=data.get("prompt_eval_count"),
-                    eval_count=data.get("eval_count"),
-                    total_duration=data.get("total_duration"),
-                )
+                else:
+                    response = self.session.post(
+                        url, json=payload, timeout=timeout
+                    )
+                response.raise_for_status()
+                return response
             except requests.RequestException as exc:
+                if response is not None:
+                    response.close()
                 is_last_attempt = attempt == self.config.retry_attempts - 1
                 if not _is_retryable_exception(exc) or is_last_attempt:
                     attempts_used = attempt + 1
@@ -337,6 +344,177 @@ class OllamaClient:
                 time.sleep(2 ** attempt)
 
         raise LLMGenerationError("Unexpected error in Ollama generation")
+
+    @staticmethod
+    def _iter_ndjson_chunks(
+        response: requests.Response,
+        extract_chunk: Callable[[Dict[str, Any]], Any],
+    ) -> Iterator[str]:
+        """Stream non-empty text chunks from an Ollama NDJSON HTTP response."""
+        try:
+            for raw_line in response.iter_lines():
+                if not raw_line:
+                    continue
+                if isinstance(raw_line, bytes):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                else:
+                    line = str(raw_line).strip()
+                if not line:
+                    continue
+
+                try:
+                    data = json.loads(line)
+                except ValueError as exc:
+                    raise LLMGenerationError(
+                        f"Invalid JSON response from Ollama: {exc}"
+                    ) from exc
+
+                if not isinstance(data, dict):
+                    raise LLMGenerationError(
+                        "Invalid response from Ollama: expected a JSON object."
+                    )
+
+                if data.get("error"):
+                    raise LLMGenerationError(f"Ollama API error: {data['error']}")
+
+                chunk = extract_chunk(data)
+                if isinstance(chunk, str) and chunk:
+                    yield chunk
+
+                if data.get("done") is True:
+                    break
+        finally:
+            response.close()
+
+    def generate(
+        self,
+        prompt: str,
+        model: Optional[str] = None,
+        stream: bool = False,
+    ) -> Union[LLMResponse, Iterator[str]]:
+        """
+        Generate text from a prompt using /api/generate.
+
+        Args:
+            prompt: The input prompt for text generation.
+            model: Optional local model override. Defaults to config.model_name.
+            stream: Whether to stream text chunks as an Iterator[str].
+
+        Returns:
+            LLMResponse when stream=False, or Iterator[str] when stream=True.
+
+        Raises:
+            ConfigurationError: If model_name or base_url violates local_only.
+            LLMGenerationError: If generation fails or response is invalid.
+        """
+        base_url, effective_model = self._prepare_request(model)
+        url = f"{base_url}/api/generate"
+        payload = {
+            "model": effective_model,
+            "prompt": prompt,
+            "stream": stream,
+            "options": self._build_options(),
+        }
+
+        response = self._post_with_retries(url, payload, stream=stream)
+        if stream:
+            return self._iter_ndjson_chunks(
+                response, lambda data: data.get("response", "")
+            )
+
+        data = self._parse_json_object(response)
+        content = data.get("response")
+        if not isinstance(content, str):
+            raise LLMGenerationError(
+                "Invalid response from Ollama: 'response' field must be a string."
+            )
+
+        model_val = data.get("model")
+        model_name = (
+            model_val
+            if isinstance(model_val, str) and model_val
+            else effective_model
+        )
+
+        return LLMResponse(
+            content=content,
+            model=model_name,
+            prompt_eval_count=data.get("prompt_eval_count"),
+            eval_count=data.get("eval_count"),
+            total_duration=data.get("total_duration"),
+        )
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        model: Optional[str] = None,
+        stream: bool = False,
+    ) -> Union[LLMResponse, Iterator[str]]:
+        """
+        Generate a chat completion using /api/chat.
+
+        Args:
+            messages: Non-empty list of message dicts with 'role' and 'content'.
+            model: Optional local model override. Defaults to config.model_name.
+            stream: Whether to stream text chunks as an Iterator[str].
+
+        Returns:
+            LLMResponse when stream=False, or Iterator[str] when stream=True.
+
+        Raises:
+            ConfigurationError: If model or base_url violates local_only.
+            LLMGenerationError: If messages are invalid, request fails, or
+                response payload is malformed.
+        """
+        self._validate_messages(messages)
+        base_url, effective_model = self._prepare_request(model)
+        url = f"{base_url}/api/chat"
+        payload = {
+            "model": effective_model,
+            "messages": messages,
+            "stream": stream,
+            "options": self._build_options(),
+        }
+
+        response = self._post_with_retries(url, payload, stream=stream)
+        if stream:
+            return self._iter_ndjson_chunks(
+                response,
+                lambda data: (
+                    data["message"].get("content", "")
+                    if isinstance(data.get("message"), dict)
+                    else ""
+                ),
+            )
+
+        data = self._parse_json_object(response)
+        message = data.get("message")
+        if not isinstance(message, dict):
+            raise LLMGenerationError(
+                "Invalid response from Ollama: 'message' field must be an object."
+            )
+
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise LLMGenerationError(
+                "Invalid response from Ollama: 'message.content' field must "
+                "be a string."
+            )
+
+        model_val = data.get("model")
+        model_name = (
+            model_val
+            if isinstance(model_val, str) and model_val
+            else effective_model
+        )
+
+        return LLMResponse(
+            content=content,
+            model=model_name,
+            prompt_eval_count=data.get("prompt_eval_count"),
+            eval_count=data.get("eval_count"),
+            total_duration=data.get("total_duration"),
+        )
 
     def list_models(self) -> List[str]:
         """

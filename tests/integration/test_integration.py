@@ -1,16 +1,20 @@
 """
 Integration tests for the full RAG flow.
 """
+import json
 import sqlite3
 from unittest.mock import MagicMock
 
 import pytest
 
+from src.core.exceptions import ConfigurationError
 from src.core.orchestrator import RAGOrchestrator
+from src.core.query_cache import QueryResultCache
 from src.database.connection_pool import ConnectionPool
 from src.database.models import DatabaseConfig
 from src.database.query_executor import QueryExecutor
-from src.llm.models import LLMResponse
+from src.database.schema_loader import SchemaLoader
+from src.llm.models import LLMConfig, LLMResponse
 from src.llm.ollama_client import OllamaClient
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.sql_parser import SQLParser
@@ -126,3 +130,134 @@ def test_full_flow_no_sql(orchestrator, mock_llm_client):
     assert result["status"] == "no_sql_generated"
     assert result["data"] is None
     assert "total_duration" in result
+
+
+def test_full_flow_with_real_schema_loader_cache_and_answer_synthesis(
+    db_config, mock_retriever
+):
+    """End-to-end flow with real SchemaLoader, QueryResultCache, and local OllamaClient."""
+    pool = ConnectionPool(db_config)
+    try:
+        query_executor = QueryExecutor(pool)
+        schema_loader = SchemaLoader(pool, cache_ttl=300.0)
+        query_cache = QueryResultCache(enabled=True, ttl_seconds=300.0, max_entries=16)
+        llm_config = LLMConfig(
+            base_url="http://localhost:11434",
+            model_name="sqlcoder:7b",
+            chat_model="qwen2.5-coder",
+            local_only=True,
+        )
+        llm_client = OllamaClient(llm_config)
+
+        gen_resp = MagicMock()
+        gen_resp.raise_for_status.return_value = None
+        gen_resp.json.return_value = {
+            "response": "SELECT id, name FROM patients LIMIT 10",
+            "model": "sqlcoder:7b",
+        }
+        chat_resp = MagicMock()
+        chat_resp.raise_for_status.return_value = None
+        chat_resp.json.return_value = {
+            "message": {"content": "There is 1 patient named John Doe."},
+            "model": "qwen2.5-coder",
+        }
+
+        def _fake_post(url, json=None, timeout=None, stream=False):
+            if url.endswith("/api/generate"):
+                return gen_resp
+            if url.endswith("/api/chat"):
+                return chat_resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        llm_client.session.post = MagicMock(side_effect=_fake_post)
+
+        orch = RAGOrchestrator(
+            retriever=mock_retriever,
+            llm_client=llm_client,
+            prompt_builder=PromptBuilder(dialect="SQLite"),
+            sql_parser=SQLParser(),
+            query_executor=query_executor,
+            schema_loader=schema_loader,
+            query_cache=query_cache,
+        )
+
+        # First call: RAG bypassed via SchemaLoader, DB executed, answer synthesized
+        r1 = orch.process_query("Show all patients", user_id="dr_jane", role="doctor")
+        assert r1["status"] == "success"
+        assert r1["cached"] is False
+        assert r1["answer"] == "There is 1 patient named John Doe."
+        assert r1["summary_stats"]["row_count"] == 1
+        mock_retriever.retrieve.assert_not_called()
+
+        # Second call same user/role: hits QueryResultCache
+        r2 = orch.process_query("Show all patients", user_id="dr_jane", role="doctor")
+        assert r2["status"] == "success"
+        assert r2["cached"] is True
+
+        # Third call different user: cache miss (RBAC/HIPAA isolation)
+        r3 = orch.process_query("Show all patients", user_id="dr_bob", role="doctor")
+        assert r3["status"] == "success"
+        assert r3["cached"] is False
+
+        # Live opt-out bypasses cache
+        r4 = orch.process_query(
+            "Show all patients", user_id="dr_jane", role="doctor", bypass_cache=True
+        )
+        assert r4["status"] == "success"
+        assert r4["cached"] is False
+    finally:
+        pool.dispose()
+
+
+def test_full_flow_execution_error_self_correction_with_real_sqlite(
+    orchestrator, mock_llm_client
+):
+    """Real SQLite DatabaseError triggers self-correction and succeeds on corrected SQL."""
+    # First SQL passes SQLite AST validator (GETDATE() is parsed as function call),
+    # then fails execution in SQLite -> repaired to valid SQLite date('now') query.
+    mock_llm_client.generate.side_effect = [
+        LLMResponse(
+            content="SELECT name FROM patients WHERE name != GETDATE() LIMIT 5",
+            model="sqlcoder:7b",
+        ),
+        LLMResponse(
+            content="SELECT name FROM patients WHERE name != date('now') LIMIT 5",
+            model="sqlcoder:7b",
+        ),
+    ]
+
+    result = orchestrator.process_query("Show patients")
+
+    assert result["status"] == "success"
+    assert result["data"]["rows"] == [{"name": "John Doe"}]
+    assert (
+        result["generated_sql"]
+        == "SELECT name FROM patients WHERE name != date('now') LIMIT 5"
+    )
+    assert mock_llm_client.generate.call_count == 2
+
+
+def test_full_flow_invalid_column_retry_injects_exact_sqlite_columns(
+    orchestrator, mock_llm_client
+):
+    """Invalid-column SecurityError injects exact cached SQLite columns on retry."""
+    mock_llm_client.generate.side_effect = [
+        LLMResponse(
+            content="SELECT nonexistent_col FROM patients LIMIT 5",
+            model="sqlcoder:7b",
+        ),
+        LLMResponse(
+            content="SELECT name FROM patients LIMIT 5",
+            model="sqlcoder:7b",
+        ),
+    ]
+
+    result = orchestrator.process_query("Show patient names")
+
+    assert result["status"] == "success"
+    assert result["data"]["rows"] == [{"name": "John Doe"}]
+    retry_prompt = mock_llm_client.generate.call_args_list[1].args[0]
+    assert "Available columns for patients:" in retry_prompt
+    assert "id" in retry_prompt
+    assert "name" in retry_prompt
+
