@@ -24,6 +24,10 @@ database:
       timeout: 30  # seconds
       max_rows: 10000
       default_limit: 1000
+      cache:
+        enabled: false
+        ttl_seconds: 300
+        max_entries: 128
 
     # Schema management
     schema:

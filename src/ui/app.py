@@ -18,11 +18,14 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from src.core.config import AppConfig, SecurityConfig, load_config
-from src.core.exceptions import ConfigurationError, LLMGenerationError, SecurityError
+from src.core.exceptions import ConfigurationError
 from src.core.logger import configure_logging, get_logger
 from src.core.orchestrator import RAGOrchestrator
+from src.core.query_cache import QueryResultCache
+from src.core.sanitization import sanitize_error_message
 from src.database.connection_pool import ConnectionPool
 from src.database.query_executor import QueryExecutor
+from src.database.schema_loader import SchemaLoader
 from src.llm.ollama_client import OllamaClient
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.sql_parser import SQLParser
@@ -129,6 +132,7 @@ def require_authentication(app_config: AppConfig) -> bool:
             if st.button("Logout", key="logout_button"):
                 st.session_state["authenticated"] = False
                 st.session_state.pop("auth_method", None)
+                st.session_state.pop("auth_username", None)
                 st.session_state.pop("messages", None)
                 st.rerun()
         return True
@@ -175,56 +179,18 @@ def require_authentication(app_config: AppConfig) -> bool:
             password=password_input,
         ):
             st.session_state["authenticated"] = True
-            st.session_state["auth_method"] = (
-                "token" if token_input and token_input.strip() else "basic"
-            )
+            is_token_login = bool(token_input and token_input.strip())
+            st.session_state["auth_method"] = "token" if is_token_login else "basic"
+            if is_token_login:
+                st.session_state.pop("auth_username", None)
+            elif username_input is not None:
+                st.session_state["auth_username"] = username_input.strip()
             st.rerun()
             return True
         st.error("Invalid credentials. Please try again.")
 
     st.stop()
     return False
-
-
-def sanitize_error_message(error: Any, context: str = "query") -> str:
-    """
-    Return a safe, user-facing error message without leaking internal or DB details.
-    """
-    if context == "config":
-        return "Application configuration error. Please contact an administrator."
-    if context == "init":
-        return (
-            "Unable to initialize the application. "
-            "Please check server logs and configuration."
-        )
-
-    if isinstance(error, SecurityError):
-        return (
-            "Your request could not be completed because the generated query "
-            "did not pass security validation. Please rephrase your question."
-        )
-    if isinstance(error, LLMGenerationError):
-        return (
-            "The language model service is currently unavailable. "
-            "Please try again later."
-        )
-
-    error_text = str(error).lower() if error is not None else ""
-    if "security violation" in error_text:
-        return (
-            "Your request could not be completed because the generated query "
-            "did not pass security validation. Please rephrase your question."
-        )
-    if "generation failed" in error_text:
-        return (
-            "The language model service is currently unavailable. "
-            "Please try again later."
-        )
-
-    return (
-        "Unable to process your request right now. "
-        "Please try again or contact an administrator."
-    )
 
 
 @st.cache_resource
@@ -238,6 +204,17 @@ def get_orchestrator() -> RAGOrchestrator:
 
     db_pool = ConnectionPool(app_config.database)
     query_executor = QueryExecutor(db_pool)
+    schema_cache_ttl = (
+        app_config.database.schema_cache_ttl
+        if app_config.database.schema_cache_enabled
+        else 0.0
+    )
+    schema_loader = SchemaLoader(db_pool, cache_ttl=schema_cache_ttl)
+    query_cache = QueryResultCache(
+        enabled=app_config.cache.enabled,
+        ttl_seconds=app_config.cache.ttl_seconds,
+        max_entries=app_config.cache.max_entries,
+    )
 
     llm_client = OllamaClient(app_config.llm)
 
@@ -273,6 +250,8 @@ def get_orchestrator() -> RAGOrchestrator:
         sql_parser=sql_parser,
         query_executor=query_executor,
         validator=validator,
+        schema_loader=schema_loader,
+        query_cache=query_cache,
     )
 
 
@@ -306,9 +285,11 @@ def build_result_dataframe(data: Dict[str, Any]) -> pd.DataFrame:
 
 
 def display_message(message: Dict[str, Any]) -> None:
-    """Display a chat message with optional data and SQL."""
+    """Display a chat message with optional metrics, data, and SQL."""
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+        if message.get("caption") and callable(getattr(st, "caption", None)):
+            st.caption(message["caption"])
         if "data" in message and message["data"] is not None:
             st.dataframe(message["data"])
         if message.get("sql"):
@@ -316,25 +297,89 @@ def display_message(message: Dict[str, Any]) -> None:
                 st.code(message["sql"], language="sql")
 
 
+_QUERY_FORWARD_KEYS = ("user_id", "role", "bypass_cache", "synthesize")
+
+
 def process_user_query(
     orchestrator: RAGOrchestrator,
     prompt: str,
     history: Optional[List[Dict[str, str]]] = None,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
     """
-    Process a user query with conversation history.
+    Process a user query with conversation history and optional scoping flags.
 
     Args:
         orchestrator: RAGOrchestrator instance.
         prompt: User's natural language query.
         history: Pre-built prior chat history (must exclude the current prompt).
+        **kwargs: Optional query parameters (``user_id``, ``role``,
+            ``bypass_cache``, ``synthesize``) forwarded only when provided.
 
     Returns:
         Dictionary with response data.
     """
     if history is None:
         history = build_chat_history(st.session_state.get("messages", []))
-    return orchestrator.process_query(prompt, history=history)
+    forward_kwargs: Dict[str, Any] = {"history": history}
+    for key in _QUERY_FORWARD_KEYS:
+        if key in kwargs and kwargs[key] is not None:
+            forward_kwargs[key] = kwargs[key]
+    return orchestrator.process_query(prompt, **forward_kwargs)
+
+
+def _build_ui_deterministic_summary(
+    orchestrator: RAGOrchestrator,
+    result_data: Dict[str, Any],
+    summary_stats: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build a deterministic plain-English summary without calling the LLM."""
+    stats = (
+        summary_stats
+        if isinstance(summary_stats, dict)
+        else RAGOrchestrator.compute_summary_stats(result_data)
+    )
+    fmt_fn = getattr(orchestrator, "_format_deterministic_summary", None)
+    if callable(fmt_fn):
+        candidate = fmt_fn(result_data, stats)
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    row_count = stats.get("row_count", 0)
+    col_count = stats.get("column_count", 0)
+    truncated = bool(stats.get("truncated", False))
+    columns = list(result_data.get("columns") or [])
+
+    if row_count == 0:
+        return "The query completed successfully and returned 0 rows."
+    if "scalar_value" in stats:
+        col_name = columns[0] if columns else "value"
+        return f"The query returned 1 row with {col_name} = {stats['scalar_value']}."
+
+    msg = f"The query returned {row_count} row(s) across {col_count} column(s)."
+    if truncated:
+        msg += " Results were truncated at the maximum row limit."
+    return msg
+
+
+def _format_result_caption(
+    result: Dict[str, Any], result_data: Dict[str, Any]
+) -> str:
+    """Format compact metrics caption for query execution metadata."""
+    row_count = result_data.get("row_count", len(result_data.get("rows", [])))
+    parts = [f"Rows: {row_count}"]
+
+    duration = result.get("total_duration")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        parts.append(f"Time: {duration:.2f}s")
+
+    if result.get("cached") is True:
+        parts.append("Cached result")
+
+    if result_data.get("truncated"):
+        parts.append("Truncated at row limit")
+
+    return " | ".join(parts)
 
 
 def main() -> None:
@@ -346,8 +391,13 @@ def main() -> None:
         if app_config.logging:
             configure_logging(app_config.logging)
     except Exception as e:
-        logger.error("Failed to load application configuration: %s", e, exc_info=True)
-        st.error(sanitize_error_message(e, context="config"))
+        safe_cfg_err = sanitize_error_message(e, context="config")
+        logger.error(
+            "Failed to load application configuration (%s): %s",
+            type(e).__name__,
+            safe_cfg_err,
+        )
+        st.error(safe_cfg_err)
         return
 
     st.title("SQL RAG Assistant")
@@ -358,9 +408,31 @@ def main() -> None:
     try:
         orchestrator = get_orchestrator()
     except Exception as e:
-        logger.error("Failed to initialize application: %s", e, exc_info=True)
-        st.error(sanitize_error_message(e, context="init"))
+        safe_init_err = sanitize_error_message(e, context="init")
+        logger.error(
+            "Failed to initialize application (%s): %s",
+            type(e).__name__,
+            safe_init_err,
+        )
+        st.error(safe_init_err)
         return
+
+    bypass_cache = False
+    if app_config.cache.enabled:
+        sidebar_ctx = getattr(st, "sidebar", None)
+        if sidebar_ctx is not None and hasattr(sidebar_ctx, "__enter__"):
+            with sidebar_ctx:
+                toggle_fn = getattr(st, "toggle", None) or getattr(
+                    st, "checkbox", None
+                )
+                if callable(toggle_fn):
+                    raw_toggle = toggle_fn(
+                        "Live query (bypass cache)",
+                        value=False,
+                        key="bypass_cache_toggle",
+                    )
+                    if isinstance(raw_toggle, bool):
+                        bypass_cache = raw_toggle
 
     # Initialize chat history
     if "messages" not in st.session_state:
@@ -380,62 +452,127 @@ def main() -> None:
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
+            can_stream = callable(getattr(st, "write_stream", None)) and callable(
+                getattr(orchestrator, "stream_answer", None)
+            )
+            user_id = st.session_state.get("auth_username") or (
+                "__token_user__" if st.session_state.get("authenticated") else None
+            )
+            role = app_config.security.default_role
+
+            query_kwargs: Dict[str, Any] = {
+                "history": history,
+                "role": role,
+            }
+            if user_id is not None:
+                query_kwargs["user_id"] = user_id
+            if bypass_cache:
+                query_kwargs["bypass_cache"] = True
+            if can_stream:
+                query_kwargs["synthesize"] = False
+
+            result: Optional[Dict[str, Any]] = None
+            query_error: Optional[Exception] = None
+
             with st.spinner("Thinking..."):
                 try:
-                    result = process_user_query(
-                        orchestrator, prompt, history=history
-                    )
+                    result = process_user_query(orchestrator, prompt, **query_kwargs)
+                except Exception as e:
+                    query_error = e
 
-                    if result.get("status") == "success":
-                        response_text = "Here are the results:"
-                        data = build_result_dataframe(result["data"])
+            try:
+                if query_error is not None:
+                    raise query_error
+                if result is None:
+                    raise RuntimeError("No result returned from query processor.")
+
+                if result.get("status") == "success":
+                    result_data = result["data"]
+                    data = build_result_dataframe(result_data)
+                    generated_sql = result.get("generated_sql")
+
+                    pre_answer = result.get("answer")
+                    if isinstance(pre_answer, str) and pre_answer.strip():
+                        response_text = pre_answer.strip()
                         st.markdown(response_text)
-                        st.dataframe(data)
-                        if result["data"].get("truncated"):
-                            st.info(
-                                "Results were truncated to the maximum row limit."
+                    elif can_stream:
+                        streamed = st.write_stream(
+                            orchestrator.stream_answer(
+                                prompt, generated_sql or "", result_data
                             )
-
-                        generated_sql = result.get("generated_sql")
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "content": response_text,
-                            "data": data,
-                            "sql": generated_sql,
-                        })
-
-                        if generated_sql:
-                            with st.expander("Generated SQL"):
-                                st.code(generated_sql, language="sql")
-
-                    elif result.get("status") == "no_sql_generated":
-                        response_text = (
-                            "I couldn't generate a valid SQL query for your request."
+                        )
+                        if isinstance(streamed, str) and streamed.strip():
+                            response_text = streamed.strip()
+                        else:
+                            response_text = _build_ui_deterministic_summary(
+                                orchestrator,
+                                result_data,
+                                result.get("summary_stats"),
+                            )
+                            st.markdown(response_text)
+                    else:
+                        response_text = _build_ui_deterministic_summary(
+                            orchestrator,
+                            result_data,
+                            result.get("summary_stats"),
                         )
                         st.markdown(response_text)
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "content": response_text,
-                        })
 
-                    else:
-                        raw_error = result.get("error")
-                        logger.error("Query failed: %s", raw_error)
-                        safe_error = sanitize_error_message(raw_error)
-                        st.error(safe_error)
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "content": safe_error,
-                        })
+                    caption_text = _format_result_caption(result, result_data)
+                    if caption_text and callable(getattr(st, "caption", None)):
+                        st.caption(caption_text)
 
-                except Exception as e:
-                    logger.error("Query processing error: %s", e, exc_info=True)
-                    safe_error = sanitize_error_message(e)
+                    st.dataframe(data)
+                    if result_data.get("truncated"):
+                        st.info("Results were truncated to the maximum row limit.")
+
+                    msg_record: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": response_text,
+                        "data": data,
+                        "sql": generated_sql,
+                    }
+                    if caption_text:
+                        msg_record["caption"] = caption_text
+                    st.session_state.messages.append(msg_record)
+
+                    if generated_sql:
+                        with st.expander("Generated SQL"):
+                            st.code(generated_sql, language="sql")
+
+                elif result.get("status") == "no_sql_generated":
+                    response_text = (
+                        "I couldn't generate a valid SQL query for your request."
+                    )
+                    st.markdown(response_text)
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": response_text,
+                    })
+
+                else:
+                    raw_error = result.get("error")
+                    safe_error = sanitize_error_message(raw_error)
+                    err_type = (
+                        type(raw_error).__name__
+                        if isinstance(raw_error, Exception)
+                        else "query_error"
+                    )
+                    logger.error("Query failed (%s): %s", err_type, safe_error)
                     st.error(safe_error)
                     st.session_state.messages.append({
                         "role": "assistant",
                         "content": safe_error,
                     })
+
+            except Exception as e:
+                safe_error = sanitize_error_message(e)
+                logger.error("Query failed (%s): %s", type(e).__name__, safe_error)
+                st.error(safe_error)
+                st.session_state.messages.append({
+                    "role": "assistant",
+                    "content": safe_error,
+                })
 
         if len(st.session_state.messages) > MAX_STORED_MESSAGES:
             st.session_state.messages = st.session_state.messages[

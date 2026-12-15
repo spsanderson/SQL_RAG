@@ -5,14 +5,21 @@ Tests cover loading configuration from environment variables, YAML files,
 SQLite vs SQL Server isolation, security config, logging YAML structure,
 and error handling.
 """
+
 import os
 from unittest.mock import mock_open, patch
 
-from pydantic import SecretStr
 import pytest
+from pydantic import SecretStr
 
-from src.core.config import SecurityConfig, _substitute_env_vars, load_config
+from src.core.config import (
+    CacheConfig,
+    SecurityConfig,
+    _substitute_env_vars,
+    load_config,
+)
 from src.core.exceptions import ConfigurationError
+from src.llm.models import LLMConfig
 
 
 def test_load_config_defaults():
@@ -156,7 +163,9 @@ def test_load_config_invalid_port():
 def test_load_config_from_non_root_cwd(tmp_path, monkeypatch):
     """load_config resolves config/ relative to project root when CWD lacks config/."""
     monkeypatch.chdir(tmp_path)
-    with patch.dict(os.environ, {"DB_TYPE": "sqlite", "DB_NAME": "demo.db"}, clear=True):
+    with patch.dict(
+        os.environ, {"DB_TYPE": "sqlite", "DB_NAME": "demo.db"}, clear=True
+    ):
         config = load_config()
         assert config.llm.model_name == "sqlcoder:7b"
         assert "root" in config.logging
@@ -195,25 +204,35 @@ def test_load_multiple_configs():
             mock_exists.return_value = True
 
             mock_files = {
-                os.path.join("config", "database.yaml"): """
+                os.path.join(
+                    "config", "database.yaml"
+                ): """
                     database:
                       sql_server:
                         host: db-yaml-host
                 """,
-                os.path.join("config", "ollama.yaml"): """
+                os.path.join(
+                    "config", "ollama.yaml"
+                ): """
                     ollama:
                       base_url: http://ollama-yaml:11434
                 """,
-                os.path.join("config", "rag.yaml"): """
+                os.path.join(
+                    "config", "rag.yaml"
+                ): """
                     rag:
                       vector_store:
                         collection_name: rag-yaml-collection
                 """,
-                os.path.join("config", "logging.yaml"): """
+                os.path.join(
+                    "config", "logging.yaml"
+                ): """
                     logging:
                       version: 1
                 """,
-                os.path.join("config", "security.yaml"): """
+                os.path.join(
+                    "config", "security.yaml"
+                ): """
                     security:
                       auth:
                         enabled: true
@@ -232,3 +251,131 @@ def test_load_multiple_configs():
                 assert config.rag.collection_name == "rag-yaml-collection"
                 assert config.logging["version"] == 1
                 assert config.security.auth_enabled is True
+
+
+def test_load_config_cache_and_schema_cache_defaults():
+    """Default config loads CacheConfig and DatabaseConfig schema cache fields."""
+    with patch.dict(os.environ, {"DB_PASSWORD": "default-password"}, clear=True):
+        config = load_config()
+        assert isinstance(config.cache, CacheConfig)
+        assert config.cache.enabled is False
+        assert config.cache.ttl_seconds == 300.0
+        assert config.cache.max_entries == 128
+        assert config.database.schema_cache_enabled is True
+        assert config.database.schema_cache_ttl == 3600.0
+
+
+def test_load_config_cache_env_overrides():
+    """QUERY_CACHE_* env vars override database.yaml cache defaults."""
+    env_vars = {
+        "DB_TYPE": "sqlite",
+        "DB_NAME": "demo.db",
+        "QUERY_CACHE_ENABLED": "true",
+        "QUERY_CACHE_TTL": "60.5",
+        "QUERY_CACHE_MAX_ENTRIES": "64",
+    }
+    with patch.dict(os.environ, env_vars, clear=True):
+        config = load_config()
+        assert config.cache.enabled is True
+        assert config.cache.ttl_seconds == 60.5
+        assert config.cache.max_entries == 64
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"QUERY_CACHE_ENABLED": "maybe"},
+        {"QUERY_CACHE_TTL": "not-a-float"},
+        {"QUERY_CACHE_TTL": "0"},
+        {"QUERY_CACHE_MAX_ENTRIES": "abc"},
+        {"QUERY_CACHE_MAX_ENTRIES": "0"},
+    ],
+)
+def test_load_config_cache_invalid_env_raises(bad_env):
+    """Invalid QUERY_CACHE_* env values raise ConfigurationError."""
+    env_vars = {"DB_TYPE": "sqlite", "DB_NAME": "demo.db"}
+    env_vars.update(bad_env)
+    with patch.dict(os.environ, env_vars, clear=True):
+        with pytest.raises(ConfigurationError):
+            load_config()
+
+
+def test_load_config_file_cache_override(tmp_path):
+    """Override config file supports top-level cache section."""
+    cfg_file = tmp_path / "override_cache.yaml"
+    cfg_file.write_text(
+        """
+cache:
+  enabled: true
+  ttl_seconds: 120
+  max_entries: 32
+""",
+        encoding="utf-8",
+    )
+    with patch.dict(
+        os.environ, {"DB_TYPE": "sqlite", "DB_NAME": "demo.db"}, clear=True
+    ):
+        config = load_config(str(cfg_file))
+        assert config.cache.enabled is True
+        assert config.cache.ttl_seconds == 120.0
+        assert config.cache.max_entries == 32
+
+
+def test_load_config_database_schema_cache_yaml(tmp_path):
+    """database.sql_server.schema configures schema_cache_enabled and schema_cache_ttl."""
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "database.yaml").write_text(
+        """
+database:
+  sql_server:
+    schema:
+      cache_enabled: false
+      cache_ttl: 600
+""",
+        encoding="utf-8",
+    )
+    with (
+        patch("src.core.config._resolve_config_dir", return_value=str(cfg_dir)),
+        patch.dict(os.environ, {"DB_TYPE": "sqlite", "DB_NAME": "demo.db"}, clear=True),
+    ):
+        config = load_config()
+        assert config.database.schema_cache_enabled is False
+        assert config.database.schema_cache_ttl == 600.0
+
+
+def test_load_config_llm_chat_fields_and_env_overrides():
+    """_load_llm_config loads chat_model, use_chat, available_models and env overrides."""
+    with patch.dict(
+        os.environ, {"DB_TYPE": "sqlite", "DB_NAME": "demo.db"}, clear=True
+    ):
+        config = load_config()
+        assert config.llm.model_name == "sqlcoder:7b"
+        assert config.llm.chat_model == "qwen2.5-coder"
+        assert config.llm.use_chat is False
+        names = [m["name"] for m in config.llm.available_models]
+        assert "sqlcoder:7b" in names
+        assert "qwen2.5-coder" in names
+
+    env_vars = {
+        "DB_TYPE": "sqlite",
+        "DB_NAME": "demo.db",
+        "OLLAMA_CHAT_MODEL": "qwen2.5-coder:14b",
+        "OLLAMA_USE_CHAT": "true",
+    }
+    with patch.dict(os.environ, env_vars, clear=True):
+        config = load_config()
+        assert config.llm.chat_model == "qwen2.5-coder:14b"
+        assert config.llm.use_chat is True
+
+
+def test_load_config_invalid_ollama_use_chat_raises():
+    """Invalid OLLAMA_USE_CHAT value raises ConfigurationError."""
+    env_vars = {
+        "DB_TYPE": "sqlite",
+        "DB_NAME": "demo.db",
+        "OLLAMA_USE_CHAT": "not-a-bool",
+    }
+    with patch.dict(os.environ, env_vars, clear=True):
+        with pytest.raises(ConfigurationError):
+            load_config()
